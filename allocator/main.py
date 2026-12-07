@@ -24,6 +24,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -32,7 +33,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -72,6 +73,102 @@ CONTROL_PROFILE_TIMEOUT = int(os.environ.get("CONTROL_PROFILE_TIMEOUT_SECONDS", 
 # s6 watchdog to relaunch it. Measured end-to-end well under 30s, but the wait
 # for a relaunch is capped at 90s sidecar-side, so allow more than that here.
 CONTROL_SNAPSHOT_TIMEOUT = int(os.environ.get("CONTROL_SNAPSHOT_TIMEOUT_SECONDS", "150"))
+
+# --------------------------------------------------------------------------- #
+# Per-pod overrides                                                            #
+# --------------------------------------------------------------------------- #
+# Every template above assumes a pod inside the cluster, reachable by its
+# headless-Service DNS name. That holds for chrome-vnc-{0..5} and nothing else.
+# A node like `ml110` (a bare-metal box with a real GPU, on a different subnet)
+# is leased exactly like a pod but every URL to it is different and must come in
+# over CF Tunnel. So each template gains a per-pod escape hatch, named after the
+# pod in caps with dashes as underscores — the same shape CDP_URL_CHROME_VNC_0
+# has used since v2.5. Unset means "use the template", so in-cluster pods are
+# untouched.
+#
+#   CONTROL_URL_ML110          https://control-ml110.cartforge.net
+#   POD_INTERNAL_URL_ML110     https://cdp-ml110.cartforge.net
+#   CDP_URL_ML110              https://cdp-ml110.cartforge.net
+#   POD_URL_ML110              https://ml110.cartforge.net
+#   VIEW_URL_ML110             https://view-ml110.cartforge.net
+#   CF_ACCESS_CLIENT_ID_ML110  / CF_ACCESS_CLIENT_SECRET_ML110
+def _pod_env(prefix: str, pod: str) -> Optional[str]:
+    """Per-pod env override, e.g. CONTROL_URL_ML110 for pod 'ml110'."""
+    return os.environ.get(f"{prefix}_{pod.upper().replace('-', '_')}")
+
+
+def _control_url(pod: str) -> str:
+    """Control sidecar base URL. Empty string disables wipe/snapshot for the pod."""
+    override = _pod_env("CONTROL_URL", pod)
+    if override is not None:
+        return override
+    return CONTROL_URL_TPL.format(pod=pod) if CONTROL_URL_TPL else ""
+
+
+def _pod_internal_url(pod: str) -> str:
+    """CDP relay URL the ALLOCATOR uses for its own health probe."""
+    return _pod_env("POD_INTERNAL_URL", pod) or (
+        POD_INTERNAL_URL_TPL.format(pod=pod) if POD_INTERNAL_URL_TPL else ""
+    )
+
+
+def _pod_url(pod: str) -> str:
+    return _pod_env("POD_URL", pod) or (POD_URL_TPL.format(pod=pod) if POD_URL_TPL else "")
+
+
+def _cdp_url(pod: str) -> Optional[str]:
+    """CDP URL handed to the AGENT. Per-pod override > global template > none."""
+    return _pod_env("CDP_URL", pod) or (CDP_URL_TPL.format(pod=pod) if CDP_URL_TPL else None)
+
+
+def _static_view_url(pod: str) -> Optional[str]:
+    """A node with its own permanent viewer hostname needs no Quick Tunnel.
+
+    Quick Tunnels exist because a pod's noVNC has no public name of its own and
+    the allocator can reach it in-cluster to proxy. Neither is true off-cluster:
+    the allocator cannot dial an external node's noVNC port, so a node that is
+    already published brings its own URL and we skip the spawn entirely.
+
+    This is deliberately a single-trusted-principal boundary, NOT per-lease
+    viewer isolation: ML110's viewer Access app allows Benjamin's email only
+    (no shared agent service token). Keep CDP/control service tokens on their
+    separate apps; adding one to the viewer would reopen cross-lease access.
+    """
+    return _pod_env("VIEW_URL", pod)
+
+
+def _pod_headers(pod: str) -> dict:
+    """CF Access service-token headers for a pod whose control plane is public.
+
+    In-cluster pods talk plaintext over the Service network and get {}. An
+    external node's control sidecar is only reachable through CF Tunnel, which
+    must sit behind CF Access — so the allocator has to authenticate like any
+    other service. Needs a `non_identity` policy on the Access app; an
+    allow-only policy silently 302s service tokens.
+    """
+    cid = _pod_env("CF_ACCESS_CLIENT_ID", pod)
+    sec = _pod_env("CF_ACCESS_CLIENT_SECRET", pod)
+    if not cid or not sec:
+        return {}
+    return {"CF-Access-Client-Id": cid, "CF-Access-Client-Secret": sec}
+
+
+def _cf_access_required(pod: str) -> bool:
+    return (_pod_env("CF_ACCESS_REQUIRED", pod) or "").lower() in ("1", "true", "yes")
+
+
+def _cf_access_configured(pod: str) -> bool:
+    return bool(_pod_env("CF_ACCESS_CLIENT_ID", pod) and _pod_env("CF_ACCESS_CLIENT_SECRET", pod))
+
+
+def _pod_tier(pod: str) -> str:
+    """A pod with no explicit tier belongs to the default chrome-vnc pool."""
+    return _pod_env("TIER", pod) or "chrome-vnc"
+
+
+def _eligible_pods(tier: str) -> list[str]:
+    """Only the requested tier is leasable; real hardware is never overflow."""
+    return [pod for pod in POOL if _pod_tier(pod) == tier]
 # A pod whose wipe did not verify clean is quarantined instead of going back in
 # the free list, and re-wiped every WIPE_RETRY_INTERVAL until it does. Set
 # WIPE_QUARANTINE=false to fall back to the old best-effort behaviour (free the
@@ -133,6 +230,14 @@ MAX_SESSION = int(os.environ.get("MAX_SESSION_SECONDS", "14400"))     # 4 hours
 # often instead of asking the sidecar every REAPER_INTERVAL.
 VIEWER_HOLD_GRACE = int(os.environ.get("VIEWER_HOLD_GRACE_SECONDS", "60"))
 SERVICE_TOKEN = os.environ.get("ALLOCATOR_SERVICE_TOKEN", "")
+# Comma-separated CF Access identities allowed to browse ephemerally but never
+# read/write saved login state. Empty by default: every existing caller keeps
+# its current behaviour until an operator explicitly opts an identity in.
+EPHEMERAL_ONLY_IDENTITIES = {
+    item.strip()
+    for item in os.environ.get("EPHEMERAL_ONLY_IDENTITIES", "").split(",")
+    if item.strip()
+}
 
 # Quick Tunnel (CF Cloudflare Tunnel "trycloudflare.com" mode) — per-lease
 # magic-link viewer URL. The cloudflared subprocess is spawned on acquire and
@@ -164,23 +269,148 @@ _reaping: set[str] = set()
 _dirty: dict[str, dict] = {}
 
 
+def _leases_state_path() -> Optional[Path]:
+    raw = os.environ.get("LEASES_STATE_PATH", "").strip()
+    return Path(raw) if raw else None
+
+
+def _persist_leases_locked() -> None:
+    """Persist active lease metadata so an allocator rollout preserves live sessions."""
+    path = _leases_state_path()
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        items = []
+        for pod, st in _state.items():
+            if st is None:
+                continue
+            items.append({
+                "pod": pod,
+                "lease_id": st["lease_id"],
+                "expires_at": st["expires_at"].isoformat(),
+                "leased_at": st["leased_at"].isoformat() if st.get("leased_at") else None,
+                "view_url": st.get("view_url"),
+                "quota_key": st.get("quota_key", "anonymous"),
+                "source_ip": st.get("source_ip", "unknown"),
+                "profile": st.get("profile"),
+                "extends": st.get("extends", 0),
+                "viewer_held": st.get("viewer_held", 0),
+            })
+        fd, tmp = tempfile.mkstemp(prefix=".leases-", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"leases": items}, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, str(path))
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except Exception as exc:                                              # noqa: BLE001
+        log.warning("failed to persist active leases: %s", exc)
+
+
+def _load_persisted_leases() -> None:
+    path = _leases_state_path()
+    if path is None or not path.exists():
+        return
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+        items = body.get("leases", [])
+        if not isinstance(items, list):
+            return
+        restored = 0
+        with _lock:
+            for item in items:
+                pod = item.get("pod")
+                lid = item.get("lease_id")
+                exp_raw = item.get("expires_at")
+                if not pod or pod not in _state or not lid or not exp_raw:
+                    continue
+                exp = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+                lat_raw = item.get("leased_at")
+                lat = datetime.fromisoformat(lat_raw.replace("Z", "+00:00")) if lat_raw else _now()
+                remote_or_static_viewer = (_pod_env("REMOTE_VIEWER", pod) == "true") or bool(_static_view_url(pod))
+                _state[pod] = {
+                    "lease_id": lid,
+                    "expires_at": exp,
+                    "leased_at": lat,
+                    "qt_proc": None,
+                    "view_url": item.get("view_url") if remote_or_static_viewer else None,
+                    "quota_key": item.get("quota_key", "anonymous"),
+                    "source_ip": item.get("source_ip", "unknown"),
+                    "profile": item.get("profile"),
+                    "extends": int(item.get("extends", 0)),
+                    "viewer_held": int(item.get("viewer_held", 0)),
+                }
+                _lease_to_pod[lid] = pod
+                restored += 1
+        if restored:
+            log.info("restored %d active lease(s) from %s", restored, path)
+    except Exception as exc:                                              # noqa: BLE001
+        log.warning("failed to load persisted leases from %s: %s", path, exc)
+
+
 # --------------------------------------------------------------------------- #
 # Quick Tunnel helpers                                                         #
 # --------------------------------------------------------------------------- #
-def _spawn_quick_tunnel(pod: str) -> tuple[Optional[subprocess.Popen], Optional[str]]:
+def _spawn_quick_tunnel(pod: str, lease_id: str) -> tuple[Optional[subprocess.Popen], Optional[str]]:
     """Spawn a per-lease cloudflared Quick Tunnel pointing at the pod.
 
     Returns (proc, view_url). On failure returns (None, None) and logs.
     The cloudflared process is daemonless: when we kill it the trycloudflare.com
     subdomain stops resolving / proxying (the magic-link dies with the lease).
     """
+    if _pod_env("REMOTE_VIEWER", pod) == "true":
+        started = time.monotonic()
+        status = None
+        try:
+            with httpx.Client(timeout=QUICK_TUNNEL_READY_TIMEOUT) as client:
+                response = client.post(f"{_control_url(pod)}/viewer", headers=_pod_headers(pod))
+                status = response.status_code
+                response.raise_for_status()
+                view_url = response.json().get("view_url")
+            if not isinstance(view_url, str) or not _QT_URL_RE.fullmatch(view_url):
+                raise ValueError("native worker returned an invalid viewer URL")
+            return (None, view_url)
+        except httpx.HTTPStatusError as error:
+            reason = "viewer_http_error"
+            try:
+                reported = error.response.json().get("reason")
+            except (ValueError, AttributeError):
+                reported = None
+            if reported in (
+                "tunnel_process_exited", "tunnel_registration_timeout", "tunnel_io_error",
+                "worker_busy", "worker_lifecycle_failed", "worker_http_error", "viewer_sidecar_error",
+            ):
+                reason = reported
+        except httpx.TimeoutException:
+            reason = "viewer_request_timeout"
+        except httpx.HTTPError:
+            reason = "viewer_transport_error"
+        except (ValueError, AttributeError):
+            reason = "viewer_invalid_response"
+        log.warning("remote viewer unavailable pod=%s lease=%s reason=%s http_status=%s elapsed_ms=%d",
+                    pod, lease_id, reason, status, (time.monotonic() - started) * 1000)
+        return (None, None)
+
+    # An external node already has a permanent viewer hostname of its own, and
+    # the allocator cannot reach its noVNC port to proxy anyway. Hand back the
+    # static URL with no process to babysit: nothing to kill on release, so the
+    # link stays valid across leases (the wipe, not the tunnel, is what ends a
+    # session there).
+    static = _static_view_url(pod)
+    if static:
+        return (None, static)
     if not QUICK_TUNNEL_ENABLED:
         return (None, None)
     if not shutil.which(CLOUDFLARED_BIN) and not os.path.exists(CLOUDFLARED_BIN):
         log.warning("cloudflared not found at %s; view_url disabled", CLOUDFLARED_BIN)
         return (None, None)
 
-    upstream = f"http://{POD_UPSTREAM_HOST_TPL.format(pod=pod)}:{QUICK_TUNNEL_TARGET_PORT}"
+    upstream_host = _pod_env("POD_UPSTREAM_HOST", pod) or POD_UPSTREAM_HOST_TPL.format(pod=pod)
+    upstream = f"http://{upstream_host}:{QUICK_TUNNEL_TARGET_PORT}"
     cmd = [
         CLOUDFLARED_BIN, "tunnel",
         "--url", upstream,
@@ -336,6 +566,22 @@ def _caller_identity(
     return quota_key, source_ip
 
 
+def _forbid_ephemeral(quota_key: str) -> None:
+    if quota_key in EPHEMERAL_ONLY_IDENTITIES:
+        raise HTTPException(status_code=403, detail={"error": "ephemeral_only"})
+
+
+def _ephemeral_guard(
+    authorization: Optional[str] = Header(default=None),
+    cf_jwt: Optional[str] = Header(default=None, alias="Cf-Access-Jwt-Assertion"),
+    cf_access_client_id: Optional[str] = Header(default=None, alias="CF-Access-Client-Id"),
+) -> None:
+    """Authenticate first, then reject saved-state access for opted-in callers."""
+    _check_auth(authorization)
+    quota_key, _ = _caller_identity(cf_jwt, cf_access_client_id, None, None)
+    _forbid_ephemeral(quota_key)
+
+
 # --------------------------------------------------------------------------- #
 # Audit log                                                                   #
 # --------------------------------------------------------------------------- #
@@ -398,6 +644,26 @@ def _profile_tar_path(name: str) -> Path:
     return PROFILES_DIR / f"{name}.tar.gz"
 
 
+def _write_release_profile(path: Path, data: bytes) -> None:
+    """Commit a release snapshot without truncating an existing named profile."""
+    temporary = None
+    try:
+        # NamedTemporaryFile creates a unique 0600 file on the same filesystem.
+        with tempfile.NamedTemporaryFile(
+            mode="wb", prefix=f".{path.name}.", suffix=".tmp",
+            dir=path.parent, delete=False,
+        ) as output:
+            temporary = Path(output.name)
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def _profiles_enabled() -> bool:
     try:
         PROFILES_DIR.mkdir(parents=True, exist_ok=True)
@@ -431,29 +697,30 @@ def _passkeys_enabled() -> bool:
 
 
 def _inject_profile_into_pod(pod: str, profile: dict) -> dict:
-    url = f"{CONTROL_URL_TPL.format(pod=pod)}/inject-profile"
+    url = f"{_control_url(pod)}/inject-profile"
     with httpx.Client(timeout=CONTROL_PROFILE_TIMEOUT) as c:
-        r = c.post(url, json=profile)
+        r = c.post(url, json=profile, headers=_pod_headers(pod))
         r.raise_for_status()
         return r.json()
 
 
 def _dump_profile_from_pod(pod: str, domain_filter: Optional[str] = None) -> dict:
-    url = f"{CONTROL_URL_TPL.format(pod=pod)}/dump-profile"
+    url = f"{_control_url(pod)}/dump-profile"
     body: dict = {}
     if domain_filter:
         body["domain_filter"] = domain_filter
     with httpx.Client(timeout=CONTROL_PROFILE_TIMEOUT) as c:
-        r = c.post(url, json=body)
+        r = c.post(url, json=body, headers=_pod_headers(pod))
         r.raise_for_status()
         return r.json()
 
 
 def _snapshot_profile_from_pod(pod: str, include_service_worker: bool = False) -> tuple[bytes, dict]:
     """Ask the pod's sidecar for a full-profile tarball. Returns (bytes, meta)."""
-    url = f"{CONTROL_URL_TPL.format(pod=pod)}/snapshot"
+    url = f"{_control_url(pod)}/snapshot"
     with httpx.Client(timeout=CONTROL_SNAPSHOT_TIMEOUT) as c:
-        r = c.post(url, json={"include_service_worker": include_service_worker})
+        r = c.post(url, json={"include_service_worker": include_service_worker},
+                   headers=_pod_headers(pod))
         r.raise_for_status()
         data = r.json()
     blob = base64.b64decode(data.pop("tar_b64"))
@@ -463,9 +730,10 @@ def _snapshot_profile_from_pod(pod: str, include_service_worker: bool = False) -
 
 
 def _restore_profile_into_pod(pod: str, blob: bytes) -> dict:
-    url = f"{CONTROL_URL_TPL.format(pod=pod)}/restore"
+    url = f"{_control_url(pod)}/restore"
     with httpx.Client(timeout=CONTROL_SNAPSHOT_TIMEOUT) as c:
-        r = c.post(url, json={"tar_b64": base64.b64encode(blob).decode("ascii")})
+        r = c.post(url, json={"tar_b64": base64.b64encode(blob).decode("ascii")},
+                   headers=_pod_headers(pod))
         r.raise_for_status()
         return r.json()
 
@@ -491,12 +759,12 @@ def _wipe_pod_profile(pod: str) -> bool:
     leaseholder inherited the previous session's tab. A pod short of the pool is
     cheap; handing someone else's logged-in browser out is not.
     """
-    if not CONTROL_URL_TPL:
+    if not _control_url(pod):
         return True                    # wipe not configured — nothing to verify
-    url = f"{CONTROL_URL_TPL.format(pod=pod)}/wipe"
+    url = f"{_control_url(pod)}/wipe"
     try:
         with httpx.Client(timeout=CONTROL_WIPE_TIMEOUT) as c:
-            r = c.post(url)
+            r = c.post(url, headers=_pod_headers(pod))
     except Exception as e:                                            # noqa: BLE001
         log.error("wipe pod=%s FAILED (sidecar unreachable): %s", pod, e)
         return False
@@ -713,7 +981,7 @@ def _trash_gc() -> None:
 # --------------------------------------------------------------------------- #
 class AcquireReq(BaseModel):
     ttl: Optional[int] = Field(default=None, ge=10, le=MAX_TTL, description=f"seconds, default {DEFAULT_TTL}, max {MAX_TTL}")
-    tier: Optional[str] = Field(default=None, description=f"browser tier, default '{DEFAULT_TIER}'. Currently advisory only — pool is homogenous.")
+    tier: Optional[str] = Field(default=None, description=f"Browser tier, default '{DEFAULT_TIER}'. With the native GPU default, legacy chrome-vnc and real-gpu requests select native workers. CPU fallback is operator-controlled.")
     profile: Optional[str] = Field(default=None, description="Named profile to load into the lease. A tarball profile (the default format) restores cookies + localStorage + IndexedDB; a legacy JSON profile restores cookies + localStorage only. 404 if not found.")
 
 
@@ -722,7 +990,7 @@ class AcquireResp(BaseModel):
     pod: str
     pod_url: str
     expires_at: str
-    view_url: Optional[str] = None    # per-lease magic link (CF Quick Tunnel); dies on release
+    view_url: Optional[str] = None    # per-lease Quick Tunnel for pods; a trusted-principal static viewer for external nodes
     cdp_url: Optional[str] = None     # Chrome DevTools Protocol endpoint (chrome-vnc tier)
     tier: str = DEFAULT_TIER
     profile_injected: Optional[dict] = None   # populated when AcquireReq.profile was honoured
@@ -744,17 +1012,35 @@ class ExtendReq(BaseModel):
 # --------------------------------------------------------------------------- #
 # Routes                                                                      #
 # --------------------------------------------------------------------------- #
-def _cdp_healthy(pod: str) -> bool:
-    """Ping the pod's in-cluster CDP relay before leasing it. Chromium can wedge
-    or OOM-crash-loop while _state still shows the pod 'free'; the allocator
-    would otherwise hand it out by name and the agent's connectOverCDP gets a
-    502. A dead relay returns 502 fast; only an unreachable pod hits the timeout.
-    Unhealthy pods are left in the free pool for the liveness probe to recycle."""
+def _maintenance_pods() -> set[str]:
+    path = PROFILES_DIR / '.operator' / 'maintenance.json'
     try:
-        r = httpx.get(f"{POD_INTERNAL_URL_TPL.format(pod=pod)}/json/version", timeout=2.0)
-        return r.status_code == 200
+        body = json.loads(path.read_text())
+        pods = body['pods']
+        if not isinstance(pods, list) or any(not isinstance(pod, str) or pod not in POOL for pod in pods):
+            raise ValueError('invalid maintenance pod list')
+        return set(pods)
+    except FileNotFoundError:
+        return set()
+    except Exception as exc:
+        log.error('maintenance configuration unavailable: %s', exc)
+        return set(POOL)
+
+
+def _cdp_health(pod: str) -> str:
+    """Classify CDP reachability without hiding configuration failures as load."""
+    if _cf_access_required(pod) and not _cf_access_configured(pod):
+        return "missing_credentials"
+    try:
+        r = httpx.get(f"{_pod_internal_url(pod)}/json/version", timeout=2.0,
+                      headers=_pod_headers(pod))
+        if r.status_code == 200:
+            return "healthy"
+        if r.status_code in (301, 302, 401, 403):
+            return "access_denied"
+        return "unhealthy"
     except Exception:                                                    # noqa: BLE001
-        return False
+        return "unreachable"
 
 
 @app.post("/acquire", response_model=AcquireResp)
@@ -768,11 +1054,28 @@ def acquire(
 ):
     _check_auth(authorization)
     ttl = req.ttl or DEFAULT_TTL
+    tier = req.tier or DEFAULT_TIER
+    # 現存 MCP processes 仍會傳舊 tier，唔可以只靠改預設值。
+    if DEFAULT_TIER == "native-gpu" and tier in ("chrome-vnc", "real-gpu"):
+        tier = "native-gpu"
+    eligible_pods = _eligible_pods(tier)
+    if not eligible_pods:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "unknown_tier",
+                "tier": tier,
+                "known_tiers": sorted({_pod_tier(pod) for pod in POOL}),
+            },
+        )
     quota_key, source_ip = _caller_identity(cf_jwt, cf_access_client_id, x_forwarded_for, cf_connecting_ip)
+    if req.profile:
+        _forbid_ephemeral(quota_key)
     # Atomically check per-token quota + claim a pod slot. quota check is
     # inside the lock so a burst of concurrent acquires from one token can't
     # all slip through.
     claimed_pod: Optional[str] = None
+    health_failures: list[tuple[str, str]] = []
     lease_id = str(uuid.uuid4())
     exp = _now() + timedelta(seconds=ttl)
     with _lock:
@@ -795,10 +1098,13 @@ def acquire(
                         "max_leases_per_token": MAX_LEASES_PER_TOKEN,
                     },
                 )
-        for pod in POOL:
-            if _state[pod] is None and pod not in _reaping and pod not in _dirty:
-                if not _cdp_healthy(pod):
-                    log.warning("acquire: skip pod=%s — CDP unhealthy (wedged/OOM); leaving for liveness probe to recycle", pod)
+        maintenance = _maintenance_pods()
+        for pod in eligible_pods:
+            if _state[pod] is None and pod not in _reaping and pod not in _dirty and pod not in maintenance:
+                health = _cdp_health(pod)
+                if health != "healthy":
+                    health_failures.append((pod, health))
+                    log.warning("acquire: skip pod=%s — CDP %s", pod, health)
                     continue
                 claimed_pod = pod
                 _state[pod] = {
@@ -813,33 +1119,42 @@ def acquire(
                 _state[pod]["source_ip"] = source_ip
                 _state[pod]["profile"] = req.profile
                 _lease_to_pod[lease_id] = pod
+                _persist_leases_locked()
                 break
 
     if claimed_pod is None:
+        config_failure = next(
+            (reason for pod, reason in health_failures
+             if reason in ("missing_credentials", "access_denied")),
+            None,
+        )
+        if config_failure:
+            _audit("tier_unavailable", quota_key=quota_key, source_ip=source_ip,
+                   tier=tier, reason=config_failure)
+            return JSONResponse(
+                status_code=503,
+                content={"error": "tier_unavailable", "tier": tier, "reason": config_failure},
+            )
         _track_exhausted("423")
         _audit("exhausted_423", quota_key=quota_key, source_ip=source_ip,
-               pool_size=len(POOL))
+               pool_size=len(eligible_pods))
         return JSONResponse(
             status_code=423,
             headers={"Retry-After": "30"},
-            content={"error": "pool_exhausted", "retry_after": 30, "pool_size": len(POOL)},
+            content={"error": "pool_exhausted", "retry_after": 30, "pool_size": len(eligible_pods)},
         )
 
     # Best-effort quick tunnel spawn (failure does not block the acquire — agent
     # just gets view_url=null and can fall back to allocator-mediated viewing).
-    qt_proc, view_url = _spawn_quick_tunnel(claimed_pod)
+    qt_proc, view_url = _spawn_quick_tunnel(claimed_pod, lease_id)
     with _lock:
         st = _state.get(claimed_pod)
         if st is not None and st.get("lease_id") == lease_id:
             st["qt_proc"] = qt_proc
             st["view_url"] = view_url
+            _persist_leases_locked()
 
-    # Per-pod override > global template > none.
-    cdp_url = (
-        os.environ.get(f"CDP_URL_{claimed_pod.upper().replace('-', '_')}")
-        or (CDP_URL_TPL.format(pod=claimed_pod) if CDP_URL_TPL else None)
-    )
-    tier = req.tier or DEFAULT_TIER
+    cdp_url = _cdp_url(claimed_pod)
 
     # Named-profile injection (Phase 2). If the file is missing we 404 but
     # leave the lease intact so the agent can retry without a fresh acquire.
@@ -885,7 +1200,7 @@ def acquire(
     return AcquireResp(
         lease_id=lease_id,
         pod=claimed_pod,
-        pod_url=POD_URL_TPL.format(pod=claimed_pod),
+        pod_url=_pod_url(claimed_pod),
         expires_at=exp.isoformat(),
         view_url=view_url,
         cdp_url=cdp_url,
@@ -905,6 +1220,8 @@ def release(
 ):
     _check_auth(authorization)
     rel_quota_key, rel_source_ip = _caller_identity(cf_jwt, cf_access_client_id, x_forwarded_for, cf_connecting_ip)
+    if req.save_as is not None:
+        _forbid_ephemeral(rel_quota_key)
 
     # Viewer guard. Release wipes the profile and kills the quick tunnel, so
     # doing it while the operator is mid-login destroys their work — that is the
@@ -931,6 +1248,7 @@ def release(
             raise HTTPException(status_code=404, detail="lease_not_found")
         old_state = _state[pod]
         _state[pod] = None
+        _persist_leases_locked()
         # Hold the pod out of the free list until its profile is really gone:
         # everything below is off-lock and a snapshot can take a Chromium
         # restart, so without this acquire could hand the pod to someone else
@@ -942,45 +1260,63 @@ def release(
     trashed: Optional[str] = None
     tabs: list = []
     wiped_clean = False
+    save_failed = False
     try:
         # Order: save_as BEFORE wipe (else there's nothing to dump).
-        if req.save_as:
-            if not _profiles_enabled():
-                log.warning("save_as requested but PROFILES_DIR unavailable; skipped")
-            else:
-                try:
-                    if req.save_domain_filter:
-                        # Domain filtering only exists in the CDP dump — a profile
-                        # tarball is all-or-nothing on disk. Caller opted into the
-                        # narrower format, so IndexedDB is not captured.
-                        profile = _dump_profile_from_pod(pod, req.save_domain_filter)
-                        path = _profile_path(req.save_as)
-                        path.write_text(json.dumps(profile, indent=2))
-                        saved_to = str(path)
-                        saved_format = "json"   # narrower: no IndexedDB
-                        log.info("saved profile=%s pod=%s format=json cookies=%d origins=%d → %s",
-                                 req.save_as, pod, len(profile.get("cookies", [])),
-                                 len(profile.get("origins", [])), path)
-                    else:
-                        blob, meta = _snapshot_profile_from_pod(pod, req.save_service_worker)
-                        path = _profile_tar_path(req.save_as)
-                        path.write_bytes(blob)
-                        saved_to = str(path)
-                        saved_format = "tar"
-                        # Drop a stale JSON of the same name so acquire's
-                        # tar-then-json fallback can never serve the older, thinner
-                        # copy if the tarball is later removed by hand.
-                        stale = _profile_path(req.save_as)
+        if req.save_as is not None:
+            try:
+                if not _profiles_enabled():
+                    raise RuntimeError("profiles store unavailable")
+                if req.save_domain_filter:
+                    # Domain filtering only exists in the CDP dump — a profile
+                    # tarball is all-or-nothing on disk. Caller opted into the
+                    # narrower format, so IndexedDB is not captured.
+                    path = _profile_path(req.save_as)
+                    profile = _dump_profile_from_pod(pod, req.save_domain_filter)
+                    # Evaluate metadata before commit: malformed sidecar data
+                    # must not report save failure after replacing the old file.
+                    cookie_count = len(profile.get("cookies", []))
+                    origin_count = len(profile.get("origins", []))
+                    _write_release_profile(path, json.dumps(profile, indent=2).encode("utf-8"))
+                    saved_to = str(path)
+                    saved_format = "json"   # narrower: no IndexedDB
+                    log.info("saved profile=%s pod=%s format=json cookies=%d origins=%d → %s",
+                             req.save_as, pod, cookie_count, origin_count, path)
+                else:
+                    path = _profile_tar_path(req.save_as)
+                    blob, meta = _snapshot_profile_from_pod(pod, req.save_service_worker)
+                    byte_count = len(blob)
+                    sha_prefix = meta.get("sha256", "?")[:12]
+                    path_count = len(meta.get("paths", []))
+                    stale = _profile_path(req.save_as)
+                    _write_release_profile(path, blob)
+                    saved_to = str(path)
+                    saved_format = "tar"
+                    # The tar is committed and acquire prefers it. Removing an
+                    # older JSON is best-effort, not another save commit gate.
+                    try:
                         if stale.exists():
                             stale.unlink()
                             log.info("removed superseded json profile=%s", req.save_as)
-                        log.info("saved profile=%s pod=%s format=tar bytes=%d sha256=%s paths=%d → %s",
-                                 req.save_as, pod, len(blob), meta.get("sha256", "?")[:12],
-                                 len(meta.get("paths", [])), path)
-                except HTTPException:
-                    raise
-                except Exception as e:                                    # noqa: BLE001
-                    log.error("save_as=%s pod=%s failed: %s — wipe still proceeds", req.save_as, pod, e)
+                    except OSError as e:
+                        log.warning("saved tar profile=%s but stale JSON cleanup failed: %s",
+                                    req.save_as, e)
+                    log.info("saved profile=%s pod=%s format=tar bytes=%d sha256=%s paths=%d → %s",
+                             req.save_as, pod, byte_count, sha_prefix, path_count, path)
+            except Exception as e:                                        # noqa: BLE001
+                save_failed = True
+                # Restore both indexes atomically, retaining expiry and quota.
+                # This is not a dirty pod: a retry must never wipe this lease.
+                with _lock:
+                    _state[pod] = old_state
+                    _lease_to_pod[req.lease_id] = pod
+                    _persist_leases_locked()
+                log.error("save_as=%s pod=%s failed: %s — lease preserved", req.save_as, pod, e)
+                raise HTTPException(status_code=409, detail={
+                    "error": "profile_save_failed",
+                    "lease_preserved": True,
+                    "pod": pod,
+                }) from e
 
         # Snapshot tabs + nav history BEFORE wipe (wipe navigates tabs to about:blank).
         tabs = _sidecar_tabs(pod)
@@ -997,10 +1333,10 @@ def release(
             _kill_quick_tunnel(old_state)
         wiped_clean = _wipe_pod_profile(pod)
     finally:
-        # Quarantine BEFORE the pod leaves _reaping, or acquire gets a window on
-        # a pod we already know is dirty. Also covers an exception above, where
-        # the wipe never ran at all.
-        if not wiped_clean:
+        # A failed save restored the live lease; never enqueue it for wiping.
+        # Otherwise quarantine BEFORE the pod leaves _reaping, including when
+        # another release step raised before wipe could run.
+        if not save_failed and not wiped_clean:
             _mark_dirty(pod, "wipe not verified clean on release")
         with _lock:
             _reaping.discard(pod)
@@ -1061,6 +1397,7 @@ def extend(
         st["expires_at"] = new_exp
         st["extends"] = st.get("extends", 0) + 1
         extends = st["extends"]
+        _persist_leases_locked()
     # Deliberately not _audit()ed: a 30s heartbeat would drown the audit log.
     # The running count is on /admin/status; announce only the first check-in.
     if extends == 1:
@@ -1100,7 +1437,7 @@ def viewers(
 # --------------------------------------------------------------------------- #
 # Named profiles                                                              #
 # --------------------------------------------------------------------------- #
-@app.get("/profiles")
+@app.get("/profiles", dependencies=[Depends(_ephemeral_guard)])
 def list_profiles(authorization: Optional[str] = Header(default=None)):
     _check_auth(authorization)
     if not _profiles_enabled():
@@ -1127,7 +1464,7 @@ def list_profiles(authorization: Optional[str] = Header(default=None)):
     return {"profiles": items}
 
 
-@app.get("/profiles/{name}")
+@app.get("/profiles/{name}", dependencies=[Depends(_ephemeral_guard)])
 def get_profile(name: str, authorization: Optional[str] = Header(default=None)):
     _check_auth(authorization)
     if not _profiles_enabled():
@@ -1151,7 +1488,7 @@ def get_profile(name: str, authorization: Optional[str] = Header(default=None)):
     return json.loads(path.read_text())
 
 
-@app.put("/profiles/{name}")
+@app.put("/profiles/{name}", dependencies=[Depends(_ephemeral_guard)])
 def put_profile(name: str, profile: dict, authorization: Optional[str] = Header(default=None)):
     _check_auth(authorization)
     if not _profiles_enabled():
@@ -1166,7 +1503,7 @@ def put_profile(name: str, profile: dict, authorization: Optional[str] = Header(
     return {"saved": True, "name": name, "replaced": existed}
 
 
-@app.delete("/profiles/{name}")
+@app.delete("/profiles/{name}", dependencies=[Depends(_ephemeral_guard)])
 def delete_profile(name: str, authorization: Optional[str] = Header(default=None)):
     _check_auth(authorization)
     if not _profiles_enabled():
@@ -1182,7 +1519,7 @@ def delete_profile(name: str, authorization: Optional[str] = Header(default=None
     return {"deleted": True, "name": name, "formats": removed}
 
 
-@app.get("/trash")
+@app.get("/trash", dependencies=[Depends(_ephemeral_guard)])
 def list_trash(authorization: Optional[str] = Header(default=None)):
     """Profiles binned on the last few releases/expiries, newest first."""
     _check_auth(authorization)
@@ -1194,7 +1531,7 @@ def list_trash(authorization: Optional[str] = Header(default=None)):
     }
 
 
-@app.post("/trash/{entry_id}/restore")
+@app.post("/trash/{entry_id}/restore", dependencies=[Depends(_ephemeral_guard)])
 def restore_trash(entry_id: str, body: dict,
                   authorization: Optional[str] = Header(default=None)):
     """Promote a binned profile to a named one — the forgotten-save_as rescue."""
@@ -1224,7 +1561,7 @@ def restore_trash(entry_id: str, body: dict,
             "replaced": replaced, "size": size}
 
 
-@app.delete("/trash/{entry_id}")
+@app.delete("/trash/{entry_id}", dependencies=[Depends(_ephemeral_guard)])
 def delete_trash(entry_id: str, authorization: Optional[str] = Header(default=None)):
     """Purge one entry now instead of waiting out the TTL."""
     _check_auth(authorization)
@@ -1252,7 +1589,7 @@ def _passkey_summary(creds: list) -> dict:
     return {"count": len(creds), "rp_ids": rp_ids}
 
 
-@app.get("/passkeys")
+@app.get("/passkeys", dependencies=[Depends(_ephemeral_guard)])
 def list_passkeys(authorization: Optional[str] = Header(default=None)):
     _check_auth(authorization)
     if not _passkeys_enabled():
@@ -1273,7 +1610,7 @@ def list_passkeys(authorization: Optional[str] = Header(default=None)):
     return {"passkeys": items}
 
 
-@app.get("/passkeys/{name}")
+@app.get("/passkeys/{name}", dependencies=[Depends(_ephemeral_guard)])
 def get_passkeys(name: str, authorization: Optional[str] = Header(default=None)):
     _check_auth(authorization)
     if not _passkeys_enabled():
@@ -1284,7 +1621,7 @@ def get_passkeys(name: str, authorization: Optional[str] = Header(default=None))
     return json.loads(path.read_text())
 
 
-@app.put("/passkeys/{name}")
+@app.put("/passkeys/{name}", dependencies=[Depends(_ephemeral_guard)])
 def put_passkeys(name: str, body: dict, authorization: Optional[str] = Header(default=None)):
     _check_auth(authorization)
     if not _passkeys_enabled():
@@ -1307,7 +1644,7 @@ def put_passkeys(name: str, body: dict, authorization: Optional[str] = Header(de
     return {"saved": True, "name": name, "replaced": existed, **summary}
 
 
-@app.delete("/passkeys/{name}")
+@app.delete("/passkeys/{name}", dependencies=[Depends(_ephemeral_guard)])
 def delete_passkeys(name: str, authorization: Optional[str] = Header(default=None)):
     _check_auth(authorization)
     if not _passkeys_enabled():
@@ -1321,15 +1658,21 @@ def delete_passkeys(name: str, authorization: Optional[str] = Header(default=Non
 
 
 @app.get("/status")
-def status():
+def status(
+    cf_jwt: Optional[str] = Header(default=None, alias="Cf-Access-Jwt-Assertion"),
+    cf_access_client_id: Optional[str] = Header(default=None, alias="CF-Access-Client-Id"),
+):
+    quota_key, _ = _caller_identity(cf_jwt, cf_access_client_id, None, None)
+    _forbid_ephemeral(quota_key)
     with _lock:
+        maintenance = _maintenance_pods()
         leased: list[dict] = []
         free = 0
         for pod, st in _state.items():
             if st is None:
                 # A pod mid-teardown is not free yet — counting it as such is
                 # how a caller concludes the pool has capacity it does not have.
-                if pod not in _reaping and pod not in _dirty:
+                if pod not in _reaping and pod not in _dirty and pod not in maintenance:
                     free += 1
             else:
                 leased.append(
@@ -1343,6 +1686,7 @@ def status():
                 )
         return {"pool_size": len(POOL), "free": free, "leased": leased,
                 "reaping": sorted(_reaping),
+                "maintenance": sorted(maintenance),
                 # Quarantined: a wipe that did not verify clean. Not free, not
                 # coming back until the retry thread clears it.
                 "dirty": {p: dict(v) for p, v in _dirty.items()}}
@@ -1374,12 +1718,12 @@ def whoami(request: Request, authorization: Optional[str] = Header(default=None)
 # --------------------------------------------------------------------------- #
 def _sidecar_status(pod: str) -> dict[str, Any]:
     """Best-effort fetch of the sidecar's /status (live chromium counters)."""
-    if not CONTROL_URL_TPL:
+    if not _control_url(pod):
         return {}
-    url = f"{CONTROL_URL_TPL.format(pod=pod)}/status"
+    url = f"{_control_url(pod)}/status"
     try:
         with httpx.Client(timeout=3.0) as c:
-            r = c.get(url)
+            r = c.get(url, headers=_pod_headers(pod))
             if r.status_code != 200:
                 return {}
             return r.json()
@@ -1396,12 +1740,12 @@ def _sidecar_viewers(pod: str) -> int:
     an unreachable one. Callers must treat -1 as "don't block", so a sidecar
     outage can never strand a lease.
     """
-    if not CONTROL_URL_TPL:
+    if not _control_url(pod):
         return -1
-    url = f"{CONTROL_URL_TPL.format(pod=pod)}/viewers"
+    url = f"{_control_url(pod)}/viewers"
     try:
         with httpx.Client(timeout=4.0) as c:
-            r = c.get(url)
+            r = c.get(url, headers=_pod_headers(pod))
             if r.status_code != 200:
                 return -1
             return int(r.json().get("viewers", -1))
@@ -1414,12 +1758,12 @@ def _sidecar_tabs(pod: str) -> list[dict]:
     BEFORE wipe so the audit log records where the lease went. Tolerant of an
     old sidecar without /tabs (404 -> []). Size-capped to keep audit lines sane.
     """
-    if not CONTROL_URL_TPL:
+    if not _control_url(pod):
         return []
-    url = f"{CONTROL_URL_TPL.format(pod=pod)}/tabs"
+    url = f"{_control_url(pod)}/tabs"
     try:
         with httpx.Client(timeout=8.0) as c:
-            r = c.get(url)
+            r = c.get(url, headers=_pod_headers(pod))
             if r.status_code != 200:
                 return []
             tabs = r.json().get("tabs", [])
@@ -1433,7 +1777,7 @@ def _sidecar_tabs(pod: str) -> list[dict]:
     return out
 
 
-@app.get("/admin/status")
+@app.get("/admin/status", dependencies=[Depends(_ephemeral_guard)])
 def admin_status(authorization: Optional[str] = Header(default=None)):
     """Detailed pool snapshot: per-pod lease + chromium sidecar info + queue.
     Reused by both the HTML dashboard and direct API users."""
@@ -1480,7 +1824,7 @@ def admin_status(authorization: Optional[str] = Header(default=None)):
     }
 
 
-@app.get("/admin/log")
+@app.get("/admin/log", dependencies=[Depends(_ephemeral_guard)])
 def admin_log(
     limit: int = 200,
     action: Optional[str] = None,
@@ -1829,6 +2173,7 @@ def _viewer_hold(pod: str, snap: dict) -> bool:
         cur["expires_at"] = _now() + timedelta(seconds=VIEWER_HOLD_GRACE)
         cur["viewer_held"] = cur.get("viewer_held", 0) + 1
         held = cur["viewer_held"]
+        _persist_leases_locked()
     log.info("reaper: expiry deferred pod=%s lease=%s viewers=%d hold=%d",
              pod, snap["lease_id"], n, held)
     return True
@@ -1860,6 +2205,7 @@ def _reaper() -> None:
                 log.info("expiring lease pod=%s lease=%s", pod, st["lease_id"])
                 _lease_to_pod.pop(st["lease_id"], None)
                 _state[pod] = None
+                _persist_leases_locked()
                 _reaping.add(pod)      # unacquirable until the wipe below lands
                 expired.append((pod, st))
         for pod, st in expired:
@@ -1886,6 +2232,7 @@ def _reaper() -> None:
                    extends=st.get("extends", 0), viewer_held=st.get("viewer_held", 0))
 
 
+_load_persisted_leases()
 threading.Thread(target=_reaper, daemon=True, name="reaper").start()
 threading.Thread(target=_trash_gc, daemon=True, name="trash-gc").start()
 threading.Thread(target=_dirty_retry_loop, daemon=True, name="dirty-retry").start()

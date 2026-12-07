@@ -10,14 +10,18 @@ NS      ?= browser-pool
 # perform that jump — it needs rework before it works against the VM topology
 # (see CLAUDE.md). Until then deploy single objects manually over the jump.
 # Override per call: `make remote-apply ML110=root@your-node`.
+# NOTE: this variable is a legacy name for the *deploy target* (the Proxmox
+# jump host), NOT the ml110 browser node added in 2026-09. They are different
+# machines on different subnets — do not point this at the browser node.
 ML110   ?= root@100.74.210.36
 
-.PHONY: help bundle apply restart status logs smoke integration clean
+.PHONY: help bundle apply restart status logs unit smoke integration clean
 
 help:
 	@echo "Targets:"
 	@echo "  make bundle           # render k8s/20-allocator.yaml with main.py inlined"
 	@echo "  make apply            # kubectl apply -f the rendered manifests"
+	@echo "  make unit             # allocator pure-logic tests (no cluster)"
 	@echo "  make restart          # restart allocator + chrome-vnc (pick up new code/image)"
 	@echo "  make status           # kubectl get all -n $(NS)"
 	@echo "  make logs             # tail allocator logs"
@@ -66,6 +70,27 @@ status:
 
 logs:
 	$(KUBECTL) -n $(NS) logs -f deploy/allocator --tail=200
+
+# Pure-logic allocator tests: no allocator, no cluster, no network. Needs uv
+# because the system python3 has no fastapi (same reason as the smoke recipe
+# in CLAUDE.md).
+unit:
+	uv run --quiet --with httpx --with fastapi --with 'pydantic>=2.9,<3' \
+		python tests/test_pod_overrides.py
+	uv run --quiet --with httpx --with fastapi --with 'pydantic>=2.9,<3' \
+		python tests/test_ephemeral_only.py
+	uv run --quiet --with httpx --with fastapi --with 'pydantic>=2.9,<3' \
+		python tests/test_remote_viewer.py
+	uv run --quiet --with httpx --with fastapi --with 'pydantic>=2.9,<3' \
+		python tests/test_release_save_failure.py
+	uv run --quiet --with httpx --with fastapi --with 'pydantic>=2.9,<3' \
+		python tests/test_maintenance.py
+	uv run --quiet --with httpx --with fastapi --with 'pydantic>=2.9,<3' \
+		python tests/test_gpu_default.py
+	uv run --quiet --with httpx --with fastapi --with 'pydantic>=2.9,<3' \
+		python tests/test_lease_persistence.py
+	python3 tests/test_native_worker.py
+	node --test tests/test_native_control.mjs tests/test_cpu_checkpoint.mjs clients/mcp/test-release-reconnect.mjs
 
 smoke:
 	python3 tests/smoke.py

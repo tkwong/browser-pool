@@ -91,6 +91,14 @@ count decays rather than dropping instantly. The MCP client waits that out
 is deliberately the conservative signal — a false "someone is watching" only
 delays a release; a false "nobody is watching" destroys a login.
 
+## 已批工作嘅持久跟進
+
+- 已批工作因人手 session、lease、資源或暫時故障而未能完成時，除非 Benjamin 明確話唔使，回覆前必須先 `list_schedules` 去重，再用 broker `schedule_task` 登記跟進；短期預設 `every:3600`，唔靠一次性 monitor、記憶或用戶再問。
+- `creation_key` 用穩定任務名（例如 `browser-pool-native3-followup`），重試沿用同一 key；prompt 寫齊原批准範圍、證據／進度檔、live 前提、保護現有 sessions 嘅限制、驗收同停止條件。
+- 每次 fire 先查新鮮 live 狀態：條件足夠就喺原批准內接續執行，唔重問同一個 GO；無變化用 `silent:true` 收尾，唔重複催人。唔因為到鐘而 force-release、越過安全 gate 或擴大授權。
+- 進度檔記低真 schedule ID、下一次 fire 同停止條件，並用 `list_schedules` read-back 核實；未登記成功唔可以話「會自動再跟」。
+- 驗收完成或用戶叫停就取消該任務排程，通知 audit／其他 owner 撤銷重複兜底；已完成而無待辦時唔新增空排程。
+
 ## Tests
 
 - `make smoke` — fast, allocator **REST surface only** (no CDP). **Green smoke does

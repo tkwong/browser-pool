@@ -1,5 +1,8 @@
 build/
+images/chrome-vnc/chrome/
 clients/mcp/node_modules/
+.playwright-mcp/
+CLAUDE.local.md*
 __pycache__/
 *.pyc
 .DS_Store

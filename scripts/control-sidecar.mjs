@@ -36,6 +36,9 @@ import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 
 const PORT     = parseInt(process.env.CONTROL_PORT || '9224', 10)
+const HOST     = process.env.CONTROL_HOST || '0.0.0.0'
+const WORKER_CONTROL_SOCKET = process.env.WORKER_CONTROL_SOCKET || ''
+const CDP_TIMEOUT_MS = parseInt(process.env.CONTROL_CDP_TIMEOUT_MS || '15000', 10)
 const CDP_BASE = process.env.CDP_BASE || 'http://localhost:9223'
 const HOMEPAGE = process.env.HOMEPAGE_URL || 'about:blank'
 // The Chromium profile on the per-pod `config` PVC. Read by /wipe (origin
@@ -43,17 +46,81 @@ const HOMEPAGE = process.env.HOMEPAGE_URL || 'about:blank'
 const PROFILE_ROOT = process.env.PROFILE_ROOT || '/config/.config/chromium'
 
 let lastWipe = null
+let nativeLifecycle = Promise.resolve()
+
+function serializeNativeLifecycle(operation) {
+  const current = nativeLifecycle.then(operation)
+  nativeLifecycle = current.catch(() => {})
+  return current
+}
+
+function nativeCommand(path) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ socketPath: WORKER_CONTROL_SOCKET, path, method: 'POST' }, res => {
+      const chunks = []
+      res.on('data', chunk => chunks.push(chunk))
+      res.on('error', reject)
+      res.on('end', () => {
+        if (res.statusCode !== 200) {
+          const error = new Error(`native worker ${path} returned HTTP ${res.statusCode}`)
+          if (path === '/viewer') {
+            error.viewerReason = 'worker_http_error'
+            try {
+              const reason = JSON.parse(Buffer.concat(chunks))?.reason
+              if (typeof reason === 'string') error.viewerReason = reason
+            } catch {}
+          }
+          reject(error)
+          return
+        }
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch (error) { reject(error) }
+      })
+    })
+    req.setTimeout(30000, () => req.destroy(new Error(`native worker ${path} timed out`)))
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+async function resetNativeWorker() {
+  const result = await nativeCommand('/reset')
+  const clean = result.clean === true && await chromiumAlive()
+  lastWipe = new Date().toISOString()
+  return { ...result, wiped: true, clean, at: lastWipe }
+}
 
 // --- tiny CDP client over Node 22+ built-in global WebSocket --- //
 function cdpClient(wsUrl) {
   const ws = new WebSocket(wsUrl)
   const pending = new Map()
-  const eventListeners = new Map()      // method → [handlers]
+  const eventListeners = new Map()
   let id = 0
+  let closedError = null
+  let resolveOpen, rejectOpen
+  const opened = new Promise((resolve, reject) => { resolveOpen = resolve; rejectOpen = reject })
+  const openTimer = setTimeout(() => fail(new Error('CDP connection timed out')), CDP_TIMEOUT_MS)
+  function fail(error) {
+    if (closedError) return
+    closedError = error
+    clearTimeout(openTimer)
+    rejectOpen(error)
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer)
+      entry.reject(error)
+    }
+    pending.clear()
+    try { ws.close() } catch {}
+  }
+  ws.addEventListener('open', () => { clearTimeout(openTimer); resolveOpen() }, { once: true })
+  ws.addEventListener('close', () => fail(new Error('CDP connection closed')))
+  ws.addEventListener('error', () => fail(new Error('CDP transport error')))
   ws.addEventListener('message', ev => {
-    const msg = JSON.parse(ev.data.toString())
+    if (closedError) return
+    let msg
+    try { msg = JSON.parse(ev.data.toString()) } catch { fail(new Error('invalid CDP response')); return }
     if (msg.id && pending.has(msg.id)) {
-      const { resolve, reject } = pending.get(msg.id)
+      const { resolve, reject, timer } = pending.get(msg.id)
+      clearTimeout(timer)
       pending.delete(msg.id)
       if (msg.error) reject(new Error(`${msg.error.code} ${msg.error.message}`))
       else resolve(msg.result)
@@ -61,29 +128,27 @@ function cdpClient(wsUrl) {
       for (const fn of eventListeners.get(msg.method)) fn(msg.params)
     }
   })
-  ws.addEventListener('error', () => {})
-  const opened = new Promise((res, rej) => {
-    ws.addEventListener('open', res, { once: true })
-    ws.addEventListener('error', rej, { once: true })
-  })
   return {
     ready: opened,
     send(method, params = {}) {
+      if (closedError) return Promise.reject(closedError)
       const myId = ++id
-      const promise = new Promise((resolve, reject) => pending.set(myId, { resolve, reject }))
-      ws.send(JSON.stringify({ id: myId, method, params }))
-      return promise
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => fail(new Error(`CDP command timed out: ${method}`)), CDP_TIMEOUT_MS)
+        pending.set(myId, { resolve, reject, timer })
+        try { ws.send(JSON.stringify({ id: myId, method, params })) } catch { fail(new Error('CDP send failed')) }
+      })
     },
     on(method, fn) {
       if (!eventListeners.has(method)) eventListeners.set(method, [])
       eventListeners.get(method).push(fn)
     },
-    close() { try { ws.close() } catch {} },
+    close() { fail(new Error('CDP connection closed')) },
   }
 }
 
 async function browserClient() {
-  const r = await fetch(`${CDP_BASE}/json/version`)
+  const r = await fetch(`${CDP_BASE}/json/version`, { signal: AbortSignal.timeout(CDP_TIMEOUT_MS) })
   if (!r.ok) throw new Error(`/json/version ${r.status}`)
   const v = await r.json()
   if (!v.webSocketDebuggerUrl) throw new Error('no webSocketDebuggerUrl')
@@ -99,13 +164,13 @@ async function pageClient(wsUrl) {
 }
 
 async function listTargets() {
-  const r = await fetch(`${CDP_BASE}/json/list`)
+  const r = await fetch(`${CDP_BASE}/json/list`, { signal: AbortSignal.timeout(CDP_TIMEOUT_MS) })
   if (!r.ok) return []
   return r.json()
 }
 
 async function chromiumAlive() {
-  try { return (await fetch(`${CDP_BASE}/json/version`)).ok } catch { return false }
+  try { return (await fetch(`${CDP_BASE}/json/version`, { signal: AbortSignal.timeout(CDP_TIMEOUT_MS) })).ok } catch { return false }
 }
 
 async function readBody(req) {
@@ -372,6 +437,7 @@ async function clearClipboard() {
 
 // --- WIPE --- //
 async function wipe() {
+  await fs.rm(`${PROFILE_ROOT}/${SESSION_COOKIES_PATH}`, { force: true })
   const browser = await browserClient()
   let wipedSummary = { cookies_seen: 0, origins_seen: 0, origins_wiped: 0, origins_failed: [] }
   let completed = false
@@ -758,6 +824,46 @@ const SNAPSHOT_PATHS = [
 // restoring a stale registration alongside fresh IndexedDB is more likely to
 // confuse a site than to help it. The registration re-installs on first load.
 const SERVICE_WORKER_PATH = 'Default/Service Worker'
+const SESSION_COOKIES_PATH = 'Default/.browser-pool-session-cookies.json'
+
+async function captureSessionCookies() {
+  const browser = await browserClient()
+  try {
+    const { cookies } = await browser.send('Storage.getCookies')
+    if (cookies.some(cookie => cookie.session && cookie.partitionKeyOpaque)) {
+      throw new Error('cannot snapshot an opaque session-cookie partition')
+    }
+    const fields = ['name', 'value', 'domain', 'path', 'secure', 'httpOnly', 'sameSite', 'priority', 'sourceScheme', 'sourcePort', 'partitionKey']
+    return cookies.filter(cookie => cookie.session).map(cookie =>
+      Object.fromEntries(fields.filter(key => cookie[key] !== undefined).map(key => [key, cookie[key]])))
+  } finally { browser.close() }
+}
+
+async function applySessionCookies(cookies) {
+  if (!Array.isArray(cookies)) throw new Error('invalid session cookie snapshot')
+  if (!cookies.length) return
+  const browser = await browserClient()
+  try {
+    await browser.send('Storage.setCookies', { cookies })
+  } catch {
+    throw new Error('session cookie restore failed')
+  } finally { browser.close() }
+}
+
+async function readSessionCookies() {
+  const file = `${PROFILE_ROOT}/${SESSION_COOKIES_PATH}`
+  const stat = await fs.lstat(file)
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('invalid session cookie snapshot file')
+  try {
+    const body = JSON.parse(await fs.readFile(file, 'utf8'))
+    if (body.schema !== 'browser-pool/session-cookies@v1' || !Array.isArray(body.cookies)) {
+      throw new Error('invalid schema')
+    }
+    return body.cookies
+  } catch {
+    throw new Error('invalid session cookie snapshot')
+  }
+}
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
@@ -784,6 +890,13 @@ function run(cmd, args, stdin = null) {
 // and poll the relay instead of awaiting the CDP response.
 async function stopChromium(timeoutMs = 25000) {
   const t0 = Date.now()
+  if (WORKER_CONTROL_SOCKET) {
+    const result = await nativeCommand('/pause')
+    if (result.paused !== true || result.chrome_down !== true) {
+      throw new Error('native worker did not pause Chromium')
+    }
+    return { down: true, ms: Date.now() - t0 }
+  }
   try {
     const b = await browserClient()
     b.send('Browser.close').catch(() => {})
@@ -801,6 +914,13 @@ async function stopChromium(timeoutMs = 25000) {
 
 async function waitChromiumUp(timeoutMs = 90000) {
   const t0 = Date.now()
+  if (WORKER_CONTROL_SOCKET) {
+    const result = await nativeCommand('/resume')
+    if (result.ready !== true || !(await chromiumAlive())) {
+      throw new Error('native worker did not resume Chromium')
+    }
+    return { up: true, ms: Date.now() - t0 }
+  }
   while (Date.now() - t0 < timeoutMs) {
     if (await chromiumAlive()) return { up: true, ms: Date.now() - t0 }
     await sleep(500)
@@ -837,6 +957,7 @@ function assertSafeEntries(entries) {
 
 async function snapshotProfile({ include_service_worker = false } = {}) {
   const t0 = Date.now()
+  const sessionCookies = await captureSessionCookies()
   const stopped = await stopChromium()
   if (!stopped.down) {
     throw new Error(`refusing to snapshot a live profile: ${stopped.error || 'chromium still running'}`)
@@ -845,10 +966,17 @@ async function snapshotProfile({ include_service_worker = false } = {}) {
   try {
     paths = await existingSnapshotPaths(include_service_worker)
     if (!paths.length) throw new Error(`no profile paths found under ${PROFILE_ROOT}`)
+    if (sessionCookies) {
+      const file = `${PROFILE_ROOT}/${SESSION_COOKIES_PATH}`
+      await fs.rm(file, { force: true })
+      await fs.writeFile(file, JSON.stringify({ schema: 'browser-pool/session-cookies@v1', cookies: sessionCookies }), { mode: 0o600, flag: 'wx' })
+      paths.push(SESSION_COOKIES_PATH)
+    }
     tar = (await run('tar', ['-czf', '-', '-C', PROFILE_ROOT, ...paths])).stdout
   } finally {
     // Always bring the browser back, even if tar blew up.
     restarted = await waitChromiumUp()
+    if (sessionCookies) await applySessionCookies(sessionCookies)
   }
   return {
     schema: 'browser-pool/profile-tar@v1',
@@ -886,7 +1014,9 @@ async function restoreProfile({ tar_b64 } = {}) {
     throw new Error(`refusing to overwrite a live profile: ${stopped.error || 'chromium still running'}`)
   }
   let restarted
+  let restoredSessionCookies = null
   try {
+    await fs.rm(`${PROFILE_ROOT}/${SESSION_COOKIES_PATH}`, { force: true })
     for (const rel of replaced) {
       await fs.rm(`${PROFILE_ROOT}/${rel}`, { recursive: true, force: true }).catch(() => {})
     }
@@ -896,9 +1026,11 @@ async function restoreProfile({ tar_b64 } = {}) {
     // whatever already owns the profile root rather than hardcoding the uid.
     const owner = await fs.stat(PROFILE_ROOT)
     await run('chown', ['-R', `${owner.uid}:${owner.gid}`, PROFILE_ROOT])
+    if (entries.includes(SESSION_COOKIES_PATH)) restoredSessionCookies = await readSessionCookies()
   } finally {
     restarted = await waitChromiumUp()
   }
+  if (restoredSessionCookies) await applySessionCookies(restoredSessionCookies)
   return {
     restored: true,
     bytes: tar.length,
@@ -913,22 +1045,40 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x')
   res.setHeader('Content-Type', 'application/json')
   try {
-    if (req.method === 'POST' && url.pathname === '/wipe')             res.end(JSON.stringify(await wipe()))
-    else if (req.method === 'POST' && url.pathname === '/dump-profile') res.end(JSON.stringify(await dumpProfile(await readBody(req))))
-    else if (req.method === 'POST' && url.pathname === '/inject-profile') res.end(JSON.stringify(await injectProfile(await readBody(req))))
-    else if (req.method === 'POST' && url.pathname === '/snapshot')   res.end(JSON.stringify(await snapshotProfile(await readBody(req))))
-    else if (req.method === 'POST' && url.pathname === '/restore')    res.end(JSON.stringify(await restoreProfile(await readBody(req))))
-    else if (req.method === 'GET' && url.pathname === '/tabs')          res.end(JSON.stringify(await tabs()))
-    else if (req.method === 'GET' && url.pathname === '/viewers')      res.end(JSON.stringify(await viewers()))
-    else if (req.method === 'GET' && url.pathname === '/status')       res.end(JSON.stringify(await status()))
-    else if (req.method === 'GET' && url.pathname === '/healthz')      res.end(JSON.stringify({ ok: true }))
-    else { res.statusCode = 404; res.end(JSON.stringify({ error: 'not_found' })) }
+    if (WORKER_CONTROL_SOCKET &&
+        (req.headers.origin !== undefined || !/^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(req.headers.host || ''))) {
+      res.statusCode = 403
+      res.end(JSON.stringify({ error: 'browser_origin_not_allowed' }))
+      return
+    }
+    const dispatch = async () => {
+      if (req.method === 'POST' && url.pathname === '/wipe')             res.end(JSON.stringify(await (WORKER_CONTROL_SOCKET ? resetNativeWorker() : wipe())))
+      else if (WORKER_CONTROL_SOCKET && req.method === 'POST' && url.pathname === '/viewer') res.end(JSON.stringify(await nativeCommand('/viewer')))
+      else if (req.method === 'POST' && url.pathname === '/dump-profile') res.end(JSON.stringify(await dumpProfile(await readBody(req))))
+      else if (req.method === 'POST' && url.pathname === '/inject-profile') res.end(JSON.stringify(await injectProfile(await readBody(req))))
+      else if (req.method === 'POST' && url.pathname === '/snapshot')   res.end(JSON.stringify(await snapshotProfile(await readBody(req))))
+      else if (req.method === 'POST' && url.pathname === '/restore')    res.end(JSON.stringify(await restoreProfile(await readBody(req))))
+      else if (req.method === 'GET' && url.pathname === '/tabs')          res.end(JSON.stringify(await tabs()))
+      else if (req.method === 'GET' && url.pathname === '/viewers')      res.end(JSON.stringify(await viewers()))
+      else if (req.method === 'GET' && url.pathname === '/status')       res.end(JSON.stringify(await status()))
+      else if (req.method === 'GET' && url.pathname === '/healthz')      res.end(JSON.stringify({ ok: true }))
+      else { res.statusCode = 404; res.end(JSON.stringify({ error: 'not_found' })) }
+    }
+    if (WORKER_CONTROL_SOCKET && req.method === 'POST' && ['/wipe', '/snapshot', '/restore', '/inject-profile', '/viewer'].includes(url.pathname)) {
+      await serializeNativeLifecycle(dispatch)
+    } else {
+      await dispatch()
+    }
   } catch (e) {
     res.statusCode = 500
-    res.end(JSON.stringify({ error: String(e?.message ?? e) }))
+    if (WORKER_CONTROL_SOCKET && req.method === 'POST' && url.pathname === '/viewer') {
+      res.end(JSON.stringify({ error: 'viewer_unavailable', reason: e?.viewerReason ?? 'viewer_sidecar_error' }))
+    } else {
+      res.end(JSON.stringify({ error: String(e?.message ?? e) }))
+    }
   }
 })
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, HOST, () => {
   console.log(`[control-sidecar] listening on :${PORT}, cdp=${CDP_BASE}`)
 })

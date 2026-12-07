@@ -62,11 +62,11 @@ spec:
                 fastapi==0.115.0 uvicorn==0.30.6 httpx==0.27.2 'pydantic>=2.9,<3'
               exec uvicorn main:app --host 0.0.0.0 --port 8000 --log-level info
           env:
-            # chrome-vnc × 6 replicas (Proxmox migration 2026-06-16; the k3s VM
-            # has the RAM headroom the old ML110 node lacked). Keep POOL_PODS, the
-            # StatefulSet replicas (k8s/40), and CDP_URL_CHROME_VNC_* all in sync.
-            - { name: POOL_PODS,                value: "chrome-vnc-0,chrome-vnc-1,chrome-vnc-2,chrome-vnc-3,chrome-vnc-4,chrome-vnc-5" }
-            - { name: DEFAULT_TIER,             value: "chrome-vnc" }
+            # CPU 只供人工回退；native 滿額唔會自動轉派 CPU。優先派 proxmox-1 隔離容器，ml110 留兩個並行後備。
+            - { name: POOL_PODS,                value: "chrome-vnc-0,chrome-vnc-1,pve1-native-1,pve1-native-2,pve1-native-3,ml110-native-1,ml110-native-2" }
+            - { name: DEFAULT_TIER,             value: "native-gpu" }
+            - { name: TIER_CHROME_VNC_0,         value: "cpu-fallback" }
+            - { name: TIER_CHROME_VNC_1,         value: "cpu-fallback" }
             # Per-pod CF Tunnel hostname template (informational only; the
             # client uses cdp_url + view_url, not pod_url). Change to your
             # own domain or leave empty.
@@ -80,10 +80,63 @@ spec:
             # lower latency, but no longer the published path.
             - { name: CDP_URL_CHROME_VNC_0,     value: "https://cdp-chrome-vnc-0.cartforge.net" }
             - { name: CDP_URL_CHROME_VNC_1,     value: "https://cdp-chrome-vnc-1.cartforge.net" }
-            - { name: CDP_URL_CHROME_VNC_2,     value: "https://cdp-chrome-vnc-2.cartforge.net" }
-            - { name: CDP_URL_CHROME_VNC_3,     value: "https://cdp-chrome-vnc-3.cartforge.net" }
-            - { name: CDP_URL_CHROME_VNC_4,     value: "https://cdp-chrome-vnc-4.cartforge.net" }
-            - { name: CDP_URL_CHROME_VNC_5,     value: "https://cdp-chrome-vnc-5.cartforge.net" }
+            # proxmox-1 獨立 LXC GPU workers（優先派租）。
+            - { name: TIER_PVE1_NATIVE_1, value: "native-gpu" }
+            - { name: REMOTE_VIEWER_PVE1_NATIVE_1, value: "true" }
+            - { name: CF_ACCESS_REQUIRED_PVE1_NATIVE_1, value: "true" }
+            - { name: CONTROL_URL_PVE1_NATIVE_1, value: "https://cdp-pve1.cartforge.net/native/1/control" }
+            - { name: POD_INTERNAL_URL_PVE1_NATIVE_1, value: "https://cdp-pve1.cartforge.net/native/1" }
+            - { name: CDP_URL_PVE1_NATIVE_1, value: "https://cdp-pve1.cartforge.net/native/1" }
+            - { name: POD_URL_PVE1_NATIVE_1, value: "https://cdp-pve1.cartforge.net/native/1" }
+            - name: CF_ACCESS_CLIENT_ID_PVE1_NATIVE_1
+              valueFrom: { secretKeyRef: { name: allocator-secrets, key: CF_ACCESS_CLIENT_ID_ML110 } }
+            - name: CF_ACCESS_CLIENT_SECRET_PVE1_NATIVE_1
+              valueFrom: { secretKeyRef: { name: allocator-secrets, key: CF_ACCESS_CLIENT_SECRET_ML110 } }
+            - { name: TIER_PVE1_NATIVE_2, value: "native-gpu" }
+            - { name: REMOTE_VIEWER_PVE1_NATIVE_2, value: "true" }
+            - { name: CF_ACCESS_REQUIRED_PVE1_NATIVE_2, value: "true" }
+            - { name: CONTROL_URL_PVE1_NATIVE_2, value: "https://cdp-pve1.cartforge.net/native/2/control" }
+            - { name: POD_INTERNAL_URL_PVE1_NATIVE_2, value: "https://cdp-pve1.cartforge.net/native/2" }
+            - { name: CDP_URL_PVE1_NATIVE_2, value: "https://cdp-pve1.cartforge.net/native/2" }
+            - { name: POD_URL_PVE1_NATIVE_2, value: "https://cdp-pve1.cartforge.net/native/2" }
+            - name: CF_ACCESS_CLIENT_ID_PVE1_NATIVE_2
+              valueFrom: { secretKeyRef: { name: allocator-secrets, key: CF_ACCESS_CLIENT_ID_ML110 } }
+            - name: CF_ACCESS_CLIENT_SECRET_PVE1_NATIVE_2
+              valueFrom: { secretKeyRef: { name: allocator-secrets, key: CF_ACCESS_CLIENT_SECRET_ML110 } }
+            - { name: TIER_PVE1_NATIVE_3, value: "native-gpu" }
+            - { name: REMOTE_VIEWER_PVE1_NATIVE_3, value: "true" }
+            - { name: CF_ACCESS_REQUIRED_PVE1_NATIVE_3, value: "true" }
+            - { name: CONTROL_URL_PVE1_NATIVE_3, value: "https://cdp-pve1.cartforge.net/native/3/control" }
+            - { name: POD_INTERNAL_URL_PVE1_NATIVE_3, value: "https://cdp-pve1.cartforge.net/native/3" }
+            - { name: CDP_URL_PVE1_NATIVE_3, value: "https://cdp-pve1.cartforge.net/native/3" }
+            - { name: POD_URL_PVE1_NATIVE_3, value: "https://cdp-pve1.cartforge.net/native/3" }
+            - name: CF_ACCESS_CLIENT_ID_PVE1_NATIVE_3
+              valueFrom: { secretKeyRef: { name: allocator-secrets, key: CF_ACCESS_CLIENT_ID_ML110 } }
+            - name: CF_ACCESS_CLIENT_SECRET_PVE1_NATIVE_3
+              valueFrom: { secretKeyRef: { name: allocator-secrets, key: CF_ACCESS_CLIENT_SECRET_ML110 } }
+            # ML110 native workers（並行後備，保留 1 同 2，減去 3）。
+            - { name: TIER_ML110_NATIVE_1, value: "native-gpu" }
+            - { name: REMOTE_VIEWER_ML110_NATIVE_1, value: "true" }
+            - { name: CF_ACCESS_REQUIRED_ML110_NATIVE_1, value: "true" }
+            - { name: CONTROL_URL_ML110_NATIVE_1, value: "https://cdp-ml110.cartforge.net/native/1/control" }
+            - { name: POD_INTERNAL_URL_ML110_NATIVE_1, value: "https://cdp-ml110.cartforge.net/native/1" }
+            - { name: CDP_URL_ML110_NATIVE_1, value: "https://cdp-ml110.cartforge.net/native/1" }
+            - { name: POD_URL_ML110_NATIVE_1, value: "https://cdp-ml110.cartforge.net/native/1" }
+            - name: CF_ACCESS_CLIENT_ID_ML110_NATIVE_1
+              valueFrom: { secretKeyRef: { name: allocator-secrets, key: CF_ACCESS_CLIENT_ID_ML110 } }
+            - name: CF_ACCESS_CLIENT_SECRET_ML110_NATIVE_1
+              valueFrom: { secretKeyRef: { name: allocator-secrets, key: CF_ACCESS_CLIENT_SECRET_ML110 } }
+            - { name: TIER_ML110_NATIVE_2, value: "native-gpu" }
+            - { name: REMOTE_VIEWER_ML110_NATIVE_2, value: "true" }
+            - { name: CF_ACCESS_REQUIRED_ML110_NATIVE_2, value: "true" }
+            - { name: CONTROL_URL_ML110_NATIVE_2, value: "https://cdp-ml110.cartforge.net/native/2/control" }
+            - { name: POD_INTERNAL_URL_ML110_NATIVE_2, value: "https://cdp-ml110.cartforge.net/native/2" }
+            - { name: CDP_URL_ML110_NATIVE_2, value: "https://cdp-ml110.cartforge.net/native/2" }
+            - { name: POD_URL_ML110_NATIVE_2, value: "https://cdp-ml110.cartforge.net/native/2" }
+            - name: CF_ACCESS_CLIENT_ID_ML110_NATIVE_2
+              valueFrom: { secretKeyRef: { name: allocator-secrets, key: CF_ACCESS_CLIENT_ID_ML110 } }
+            - name: CF_ACCESS_CLIENT_SECRET_ML110_NATIVE_2
+              valueFrom: { secretKeyRef: { name: allocator-secrets, key: CF_ACCESS_CLIENT_SECRET_ML110 } }
             # Per-pod control-sidecar URL template — allocator POSTs /wipe on release.
             - { name: CONTROL_URL_TEMPLATE,     value: "http://{pod}.chrome-vnc.browser-pool.svc.cluster.local:9224" }
             - { name: QUICK_TUNNEL_TARGET_PORT, value: "3000" }                          # noVNC
@@ -91,7 +144,13 @@ spec:
             - { name: MAX_TTL_SECONDS,          value: "14400" }
             - { name: REAPER_INTERVAL_SECONDS,  value: "10" }
             - { name: PROFILES_DIR,             value: "/profiles" }
-            - { name: MAX_LEASES_PER_TOKEN,     value: "3" }   # per-CF-Access-Client-Id concurrent cap; 429 over. 3 keeps fairness headroom on a 6-pod pool (two tokens × 3 = 6).
+            - { name: LEASES_STATE_PATH,        value: "/profiles/.operator/leases.json" }
+            # 每個 token 最多三個 lease；唔會因為有 CPU 備用而自動擴容。
+            - { name: MAX_LEASES_PER_TOKEN,     value: "3" }
+            # Empty = all existing callers unchanged. At rollout, set this to a
+            # comma-separated list of CF Access common_name/email identities
+            # that may browse but may not read/write saved login state.
+            - { name: EPHEMERAL_ONLY_IDENTITIES, value: "" }
             # Profile trash: /release and the TTL reaper bin a snapshot under
             # /profiles/trash before they wipe, so a session released without
             # `save_as` is still recoverable for this long. The pod is wiped

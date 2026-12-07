@@ -1,0 +1,27 @@
+#!/bin/bash
+
+BIN=/opt/google/chrome/chrome
+
+if ! pgrep -x chrome > /dev/null; then
+  rm -f "$HOME"/.config/chromium/Singleton*
+fi
+
+if grep -q 'Seccomp:.0' /proc/1/status; then
+  ${BIN} \
+  --no-first-run \
+  --password-store=basic \
+  --simulate-outdated-no-au='Tue, 31 Dec 2099 23:59:59 GMT' \
+  --start-maximized \
+  --user-data-dir=/config/.config/chromium \
+   "$@" > /dev/null 2>&1
+else
+  ${BIN} \
+  --no-first-run \
+  --no-sandbox \
+  --password-store=basic \
+  --simulate-outdated-no-au='Tue, 31 Dec 2099 23:59:59 GMT' \
+  --start-maximized \
+  --test-type \
+  --user-data-dir=/config/.config/chromium \
+   "$@" > /dev/null 2>&1
+fi

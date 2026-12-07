@@ -196,10 +196,25 @@ if matching:
 # --------------------------------------------------------------------------- #
 step("per-token rate limit (429 token_quota_exceeded)")
 held, capped, exhausted = [], None, False
+pre_existing, caller_key = 0, None
 for _ in range(8):
     r = CLIENT.post(f"{ALLOCATOR}/acquire", json={"ttl": 60})
     if r.status_code == 200:
-        held.append(r.json()["lease_id"])
+        first_lease = r.json()["lease_id"]
+        held.append(first_lease)
+        if len(held) == 1:
+            # Identify this caller from the lease we own, then independently
+            # count leases that already existed before this smoke run.
+            admin = CLIENT.get(f"{ALLOCATOR}/admin/status")
+            if admin.status_code == 200:
+                pods = admin.json().get("pods", [])
+                own = next((p for p in pods if p.get("lease_id") == first_lease), None)
+                if own:
+                    caller_key = own.get("quota_key")
+                    pre_existing = sum(
+                        1 for p in pods
+                        if p.get("lease_id") and p.get("quota_key") == caller_key
+                    ) - 1
         continue
     if r.status_code == 429:
         capped = r
@@ -207,7 +222,10 @@ for _ in range(8):
         exhausted = True          # 423 pool_exhausted, or anything unexpected
     break
 
-check("first acquire 200", bool(held), "no lease granted")
+if held:
+    check("first acquire 200", True)
+else:
+    print("  SKIP  smoke owns no lease (caller was already at cap)")
 if exhausted:
     print("  SKIP  quota cap not reachable — pool busy with other tokens")
 else:
@@ -219,18 +237,24 @@ if capped is not None:
     err = capped.json()
     check("error=token_quota_exceeded", err.get("error") == "token_quota_exceeded")
     check("max_leases_per_token reported", isinstance(err.get("max_leases_per_token"), int))
-    check("cap matches leases actually held", err.get("max_leases_per_token") == len(held),
-          f"reported {err.get('max_leases_per_token')}, held {len(held)}")
+    check("active leases reached the cap", err.get("active_leases", -1) >= err.get("max_leases_per_token", 0),
+          f"reported max {err.get('max_leases_per_token')}, active {err.get('active_leases')}")
+    if caller_key is not None:
+        check("pre-existing + smoke leases == active", pre_existing + len(held) == err.get("active_leases"),
+              f"pre-existing {pre_existing}, smoke held {len(held)}, active {err.get('active_leases')}")
 
-# Release one → the next attempt should fit under the cap again
+# Release one → the next attempt should fit under the cap again. If smoke owns
+# no lease there is nothing safe to release, so skip rather than failing.
 if held:
     CLIENT.post(f"{ALLOCATOR}/release", json={"lease_id": held.pop()})
-r3 = CLIENT.post(f"{ALLOCATOR}/acquire", json={"ttl": 60})
-check("after release, fresh acquire 200", r3.status_code == 200, str(r3.status_code))
-if r3.status_code == 200:
-    held.append(r3.json()["lease_id"])
-for lid in held:
-    CLIENT.post(f"{ALLOCATOR}/release", json={"lease_id": lid})
+    r3 = CLIENT.post(f"{ALLOCATOR}/acquire", json={"ttl": 60})
+    check("after release, fresh acquire 200", r3.status_code == 200, str(r3.status_code))
+    if r3.status_code == 200:
+        held.append(r3.json()["lease_id"])
+    for lid in held:
+        CLIENT.post(f"{ALLOCATOR}/release", json={"lease_id": lid})
+else:
+    print("  SKIP  release/reacquire (smoke owns no lease)")
 
 
 # --------------------------------------------------------------------------- #

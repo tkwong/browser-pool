@@ -1,0 +1,70 @@
+# 只替換六個 port placeholders；保留既有 server maps、root route 同 nginx $variables。
+
+location ^~ /native/1/control/ {
+    proxy_pass http://127.0.0.1:${NATIVE_CONTROL_PORT_1}/;
+    proxy_http_version 1.1;
+    proxy_set_header Host localhost;
+    proxy_read_timeout 180s;
+    client_max_body_size 100m;
+}
+
+location ^~ /native/1/ {
+    proxy_pass http://127.0.0.1:${NATIVE_CDP_PORT_1}/;
+    proxy_http_version 1.1;
+    proxy_set_header Host localhost;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Accept-Encoding "";
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    sub_filter_types application/json;
+    sub_filter_once off;
+    sub_filter 'ws://localhost/' '$cdp_ws_scheme://$cdp_pub_host/native/1/';
+    sub_filter 'http://localhost/' '$cdp_http_scheme://$cdp_pub_host/native/1/';
+}
+
+location ^~ /native/2/control/ {
+    proxy_pass http://127.0.0.1:${NATIVE_CONTROL_PORT_2}/;
+    proxy_http_version 1.1;
+    proxy_set_header Host localhost;
+    proxy_read_timeout 180s;
+    client_max_body_size 100m;
+}
+
+location ^~ /native/2/ {
+    proxy_pass http://127.0.0.1:${NATIVE_CDP_PORT_2}/;
+    proxy_http_version 1.1;
+    proxy_set_header Host localhost;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Accept-Encoding "";
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    sub_filter_types application/json;
+    sub_filter_once off;
+    sub_filter 'ws://localhost/' '$cdp_ws_scheme://$cdp_pub_host/native/2/';
+    sub_filter 'http://localhost/' '$cdp_http_scheme://$cdp_pub_host/native/2/';
+}
+
+location ^~ /native/3/control/ {
+    proxy_pass http://127.0.0.1:${NATIVE_CONTROL_PORT_3}/;
+    proxy_http_version 1.1;
+    proxy_set_header Host localhost;
+    proxy_read_timeout 180s;
+    client_max_body_size 100m;
+}
+
+location ^~ /native/3/ {
+    proxy_pass http://127.0.0.1:${NATIVE_CDP_PORT_3}/;
+    proxy_http_version 1.1;
+    proxy_set_header Host localhost;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Accept-Encoding "";
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    sub_filter_types application/json;
+    sub_filter_once off;
+    sub_filter 'ws://localhost/' '$cdp_ws_scheme://$cdp_pub_host/native/3/';
+    sub_filter 'http://localhost/' '$cdp_http_scheme://$cdp_pub_host/native/3/';
+}

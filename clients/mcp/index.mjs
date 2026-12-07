@@ -29,7 +29,7 @@
  *                                  shape: {"CF_ACCESS_CLIENT_ID":"…","CF_ACCESS_CLIENT_SECRET":"…"}
  *
  * Optional:
- *   BROWSER_POOL_TIER              default "chrome-vnc"
+ *   BROWSER_POOL_TIER              未設定時跟 allocator 預設
  *   BROWSER_POOL_ACQUIRE_TTL       default 3600 (seconds)
  *   BROWSER_POOL_IDLE_RELEASE_MS   default 1500000 (25 minutes); 0 disables the idle reaper
  *   BROWSER_POOL_HEARTBEAT_TTL     default 900 (seconds granted per /extend)
@@ -57,7 +57,7 @@ if (!ALLOCATOR) {
 const TOKEN_FILE =
   process.env.ALLOCATOR_SERVICE_TOKEN_FILE ||
   join(homedir(), ".config", "browser-pool", "service-token.json");
-const TIER = process.env.BROWSER_POOL_TIER || "chrome-vnc";
+const TIER = process.env.BROWSER_POOL_TIER || undefined;
 const ACQUIRE_TTL = Number(process.env.BROWSER_POOL_ACQUIRE_TTL || 3600);
 // 25 min, not 5. The risk is asymmetric: a lease left lying around costs a busy
 // pod until the allocator's own ceiling, while a lease reaped out from under a
@@ -316,7 +316,7 @@ function currentUrl() {
 // needs the same auth as the REST allocator. (No effect when the operator's
 // NodePort URL is used inside the tailnet.)
 async function connectTo(cdpUrl, wantUrl = null) {
-  browser = await chromium.connectOverCDP(cdpUrl, { headers: CF_HEADERS });
+  browser = await chromium.connectOverCDP(cdpUrl, { headers: CF_HEADERS, noDefaults: true });
   context = browser.contexts()[0] || (await browser.newContext());
   const pages = context.pages();
   page =
@@ -330,21 +330,9 @@ async function ensureBrowser() {
   lastActivityMs = Date.now();
   if (browser?.isConnected()) return;
 
-  // A dead transport over a live lease. connectOverCDP has no reconnect of its
-  // own and a Browser handle stays truthy after its socket dies, so the old
-  // `if (browser) return` handed every later call a zombie for the rest of the
-  // process's life. On 2026-09-15 a CF Tunnel blip killed CDP mid-login while
-  // the pod, the viewer and the half-finished form were all still fine, and the
-  // only way back was for the operator to finish by hand.
-  //
-  // Re-dial the SAME pod: acquiring a new one wipes the profile, which is the
-  // session we are trying to rescue. A pending profile switch is the one case
-  // that genuinely wants a fresh pod, so it skips this.
-  if (browser && lease && !pendingProfile) {
+  // release 被拒或 transport 斷線，唔代表 server 上嘅 lease 已失效。
+  if (lease && !pendingProfile) {
     const wantUrl = currentUrl();
-    // Deliberately NOT browser.close(): on a CDP-connected browser that kills
-    // the remote Chromium — precisely what we are saving. The old handle's
-    // transport is already dead, so just drop it.
     browser = context = page = null;
     const check = await allocatorExtend(lease.lease_id);
     if (check?.gone) {
@@ -360,13 +348,8 @@ async function ensureBrowser() {
         log(`reconnected pod=${lease.pod} lease=${lease.lease_id} url=${page.url()}`);
         return;
       } catch (e) {
-        // Lease is ours but unreachable. Hand it back rather than orphaning a
-        // pod against the per-token quota; a viewer-held pod refuses, which is
-        // the right answer — someone is still using it.
-        log(`reconnect to pod=${lease.pod} failed: ${e.message} — releasing it and acquiring a fresh pod`);
-        const deadId = lease.lease_id;
-        lease = null;
-        allocatorRelease(deadId).catch(() => {});
+        browser = context = page = null;
+        throw new Error(`reconnect to pod=${lease.pod} failed: ${e.message} — lease preserved; retry`);
       }
     }
   }
@@ -1213,5 +1196,5 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 const transport = new StdioServerTransport();
 await server.connect(transport);
 log(
-  `MCP ready  tier=${TIER}  idle_release=${IDLE_RELEASE_MS / 1000}s  allocator=${ALLOCATOR}`
+  `MCP ready  tier=${TIER || "allocator-default"}  idle_release=${IDLE_RELEASE_MS / 1000}s  allocator=${ALLOCATOR}`
 );

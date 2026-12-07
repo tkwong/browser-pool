@@ -1,0 +1,15 @@
+{
+  "PasswordManagerEnabled": false,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "PaymentMethodPrivacySandboxEnabled": false,
+  "BrowserSignin": 0,
+  "SyncDisabled": true,
+  "PromptForDownloadLocation": false,
+  "DownloadDirectory": "${user_home}/Downloads",
+  "BrowserAddPersonEnabled": false,
+  "DefaultGeolocationSetting": 2,
+  "DefaultNotificationsSetting": 2,
+  "RestoreOnStartup": 5,
+  "RestoreOnStartupURLs": []
+}

@@ -199,7 +199,8 @@ metadata:
   namespace: browser-pool
 spec:
   serviceName: chrome-vnc
-  replicas: 6
+  replicas: 2
+  persistentVolumeClaimRetentionPolicy: { whenDeleted: Retain, whenScaled: Retain }
   # podManagementPolicy: Parallel would be nicer but the field is immutable on
   # an existing StatefulSet. Sticking with OrderedReady (default).
   #
@@ -223,12 +224,9 @@ spec:
       # Storage.clearDataForOrigin, no process kill needed.
       containers:
         - name: chromium
-          # Pinned by digest (2026-05-30) so a linuxserver bump can't silently
-          # break our Storage.* CDP contract. To upgrade: bump tag locally,
-          # `kubectl get pod chrome-vnc-0 -o jsonpath='{...imageID}'` to read
-          # the new digest, paste here, smoke test, commit.
-          image: lscr.io/linuxserver/chromium:latest@sha256:47fc8bb18cdb0844199a16e1e14b3b38ba97f6ad1659895c243ba5f2384aad1e
-          imagePullPolicy: IfNotPresent
+          # 呢個 image 已匯入節點；Chrome 版本須同 native workers 一致先可共用 IndexedDB。
+          image: localhost/browser-pool/chromium@sha256:46ef6cb316fa389f735afed6fcf7c4971b7fa11ec4339ac16b55604080885a0a
+          imagePullPolicy: Never
           env:
             - { name: PUID, value: "1000" }
             - { name: PGID, value: "1000" }

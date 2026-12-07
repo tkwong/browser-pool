@@ -10,6 +10,6 @@
   "engines": { "node": ">=20" },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
-    "playwright-core": "^1.55.0"
+    "playwright-core": "^1.60.0"
   }
 }

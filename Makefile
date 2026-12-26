@@ -89,8 +89,11 @@ unit:
 		python tests/test_gpu_default.py
 	uv run --quiet --with httpx --with fastapi --with 'pydantic>=2.9,<3' \
 		python tests/test_lease_persistence.py
+	uv run --quiet --with httpx --with fastapi --with 'pydantic>=2.9,<3' \
+		--with cryptography --with websockets \
+		python tests/test_vault.py
 	python3 tests/test_native_worker.py
-	node --test tests/test_native_control.mjs tests/test_cpu_checkpoint.mjs clients/mcp/test-release-reconnect.mjs
+	node --test tests/test_native_control.mjs tests/test_cpu_checkpoint.mjs clients/mcp/test-release-reconnect.mjs tests/test_mcp_vault.mjs
 
 smoke:
 	python3 tests/smoke.py

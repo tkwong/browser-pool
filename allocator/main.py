@@ -17,10 +17,14 @@ present `Authorization: Bearer <token>`.
 """
 
 import base64
+import hashlib
+import hmac
+import html
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -31,10 +35,11 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 from fastapi import FastAPI, Depends, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 # --------------------------------------------------------------------------- #
@@ -188,6 +193,15 @@ _PROFILE_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 # phantom profiles. Keyed by the SAME name as a profile, so `google-tkwong`
 # means one account's cookies AND its passkeys.
 PASSKEYS_DIR = PROFILES_DIR / "passkeys"
+# Encrypted web-login credential vault (Option B). Isolated from Vaultwarden
+# and profiles; zero plaintext GET endpoints. Files live under 0700 vault dir
+# as 0600 AES-256-GCM envelopes keyed by VAULT_ENCRYPTION_KEY.
+VAULT_DIR = PROFILES_DIR / "vault"
+VAULT_PUBLIC_BASE_URL = os.environ.get("VAULT_PUBLIC_BASE_URL", "https://allocator.cartforge.net").rstrip("/")
+VAULT_INTAKE_TTL_SECONDS = int(os.environ.get("VAULT_INTAKE_TTL_SECONDS", "900"))
+_vault_lock = threading.Lock()
+_vault_intakes: dict[str, dict[str, Any]] = {}       # intake_token -> record
+_vault_intake_by_id: dict[str, str] = {}             # intake_id -> intake_token
 
 # Profile trash — a grace period before a wiped profile is gone for good.
 # /release and the TTL reaper both wipe the pod, which is right (the next
@@ -2139,8 +2153,864 @@ setInterval(refresh, 5000);
 
 @app.get("/admin")
 def admin_html():
-    from fastapi.responses import HTMLResponse
     return HTMLResponse(_ADMIN_HTML)
+
+
+# --------------------------------------------------------------------------- #
+# Encrypted web-login vault (Option B: human intake + server-side CDP fill)   #
+# --------------------------------------------------------------------------- #
+_VAULT_HTML_HEADERS = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+}
+_VAULT_CSS = """
+*{box-sizing:border-box}
+body{margin:0;padding:24px 16px;background:#0f172a;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.45}
+.card{max-width:440px;margin:24px auto;background:#1e293b;border:1px solid #334155;border-radius:14px;padding:22px;box-shadow:0 12px 32px rgba(0,0,0,.35)}
+h1{font-size:19px;margin:0 0 6px;color:#f8fafc}
+.sub{font-size:13px;color:#94a3b8;margin:0 0 14px}
+.meta{background:#0f172a;border:1px solid #334155;border-radius:10px;padding:10px 12px;margin:0 0 14px;font-size:12px;word-break:break-all}
+.meta b{color:#cbd5e1}
+.warn{background:#451a03;border:1px solid #b45309;color:#fde68a;border-radius:10px;padding:9px 12px;font-size:12px;margin:0 0 16px}
+label{display:block;font-size:13px;color:#cbd5e1;margin:0 0 5px}
+input[type=text],input[type=password]{width:100%;padding:12px;border-radius:10px;border:1px solid #475569;background:#0f172a;color:#f8fafc;font-size:16px;margin:0 0 14px}
+button{width:100%;padding:13px;border:0;border-radius:10px;background:#16a34a;color:#fff;font-size:16px;font-weight:600;cursor:pointer}
+button.danger{background:#dc2626;padding:8px 12px;font-size:13px;width:auto}
+.item{background:#0f172a;border:1px solid #334155;border-radius:10px;padding:12px;margin:10px 0;font-size:13px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.muted{color:#94a3b8;font-size:12px}
+.hdr{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:0 0 6px}
+.hdr h1{margin:0}
+.lang{display:inline-flex;gap:4px;background:#0f172a;border:1px solid #334155;border-radius:8px;padding:2px;flex-shrink:0}
+.lang a{padding:4px 8px;border-radius:6px;font-size:12px;color:#94a3b8;text-decoration:none;font-weight:600}
+.lang a.on{background:#334155;color:#f8fafc}
+"""
+
+_VAULT_I18N: dict[str, dict[str, str]] = {
+    "en": {
+        "html_lang": "en",
+        "title_store": "Secure Store",
+        "item": "Item:",
+        "origins": "Allowed origins:",
+        "expires": "Expires:",
+        "warn": "Do not enter bank, brokerage, master passwords, or TOTP seeds (Tier 0). Values are encrypted on save and never revealed to agents.",
+        "username": "Username / Email",
+        "password": "Password",
+        "save_btn": "Encrypt &amp; Save",
+        "manage_link": "Manage saved credentials",
+        "saved_title": "Saved",
+        "saved_h1": "Saved Securely",
+        "saved_body_tpl": "{label} (<code>{name}</code>) has been encrypted and stored in Secure Store. Agents can only fill it server-side and can never read the plaintext.",
+        "saved_sub": "This one-time link is now expired. You may close this tab.",
+        "manage_title": "Manage Secure Store",
+        "manage_h1": "Manage Secure Store",
+        "signed_in_tpl": "Signed in as {email}",
+        "delete_btn": "Delete",
+        "empty": "No credentials saved yet.",
+        "meta_origins": "Origins:",
+        "meta_updated": "Updated:",
+        "err_invalid_title": "Link Invalid",
+        "err_invalid_h1": "Link Invalid",
+        "err_invalid_sub": "This secure input link could not be found.",
+        "err_used_title": "Link Used or Expired",
+        "err_used_h1": "Link Used or Expired",
+        "err_used_sub": "Ask the agent to generate a new link.",
+        "err_csrf_title": "Security Check Failed",
+        "err_csrf_h1": "Security Check Failed",
+        "err_csrf_sub": "Please reopen the link and try again.",
+        "err_empty_title": "Missing Input",
+        "err_empty_h1": "Please enter at least a username or password",
+        "err_large_title": "Payload Too Large",
+        "err_large_h1": "Submitted content is too large",
+    },
+    "zh": {
+        "html_lang": "zh-Hant",
+        "title_store": "Secure Store",
+        "item": "項目:",
+        "origins": "只准填入網站:",
+        "expires": "有效至:",
+        "warn": "唔好入銀行、券商、master password 或 TOTP seed（Tier 0）。提交後內容會直接加密儲存，agent 永遠睇唔到原文。",
+        "username": "Username / Email",
+        "password": "Password",
+        "save_btn": "加密儲存",
+        "manage_link": "管理已儲存帳密",
+        "saved_title": "已安全儲存",
+        "saved_h1": "已安全儲存",
+        "saved_body_tpl": "{label}（<code>{name}</code>）已經加密存入 Secure Store，agent 只可透過底層代填使用，睇唔到原文。",
+        "saved_sub": "呢條輸入連結已經失效，可以關閉呢個分頁。",
+        "manage_title": "Secure Store 管理",
+        "manage_h1": "Secure Store 管理",
+        "signed_in_tpl": "登入帳號：{email}",
+        "delete_btn": "刪除",
+        "empty": "目前未有儲存任何帳密。",
+        "meta_origins": "只准網站:",
+        "meta_updated": "更新時間:",
+        "err_invalid_title": "連結無效",
+        "err_invalid_h1": "連結無效",
+        "err_invalid_sub": "搵唔到呢條安全輸入連結。",
+        "err_used_title": "連結已過期或已使用",
+        "err_used_h1": "連結已過期或已使用",
+        "err_used_sub": "請叫 agent 重新發一條新連結。",
+        "err_csrf_title": "安全驗證失敗",
+        "err_csrf_h1": "安全驗證失敗",
+        "err_csrf_sub": "請重新開連結再試。",
+        "err_empty_title": "缺少輸入",
+        "err_empty_h1": "請至少輸入 Username 或 Password",
+        "err_large_title": "內容過長",
+        "err_large_h1": "提交內容過長",
+    },
+}
+
+
+def _vault_lang(raw: Optional[str]) -> str:
+    return "zh" if (raw or "").strip().lower() in ("zh", "zh-hk", "zh-hant", "zh-tw") else "en"
+
+
+def _vault_lang_switcher(base_path: str, lang: str) -> str:
+    en_cls = " class='on'" if lang == "en" else ""
+    zh_cls = " class='on'" if lang == "zh" else ""
+    p = html.escape(base_path, quote=True)
+    return f"<div class='lang'><a href='{p}?lang=en'{en_cls}>EN</a><a href='{p}?lang=zh'{zh_cls}>中文</a></div>"
+
+
+def _vault_manage_url(lang: str) -> str:
+    return "/vault/manage?lang=zh" if lang == "zh" else "/vault/manage"
+
+
+class VaultIntakeReq(BaseModel):
+    name: str
+    label: str
+    allowed_origins: list[str]
+    ttl_seconds: Optional[int] = None
+
+
+class VaultFillReq(BaseModel):
+    lease_id: str
+    name: str
+    tab_url: Optional[str] = None
+    username_selector: Optional[str] = None
+    password_selector: Optional[str] = None
+    submit_selector: Optional[str] = None
+    press_enter: bool = False
+    allow_non_password_input: bool = False
+
+
+def _vault_key() -> bytes:
+    raw = os.environ.get("VAULT_ENCRYPTION_KEY", "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", raw):
+        raise HTTPException(status_code=503, detail={"error": "vault_not_configured"})
+    return bytes.fromhex(raw)
+
+
+def _vault_path(name: str) -> Path:
+    if not _PROFILE_NAME_RE.match(name or ""):
+        raise HTTPException(status_code=400, detail={"error": "invalid_secret_name"})
+    return VAULT_DIR / f"{name}.enc"
+
+
+def _vault_ensure_dir() -> None:
+    VAULT_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(VAULT_DIR, 0o700)
+
+
+def _normalize_origin(raw: str) -> str:
+    if not isinstance(raw, str) or not raw.strip() or "*" in raw:
+        raise HTTPException(status_code=400, detail={"error": "invalid_origin"})
+    s = raw.strip()
+    parsed = urlparse(s)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if (
+        not scheme
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise HTTPException(status_code=400, detail={"error": "invalid_origin"})
+    allow_local = os.environ.get("VAULT_ALLOW_LOCALHOST_ORIGINS", "false").lower() in ("1", "true", "yes")
+    if scheme == "https":
+        default_port = 443
+    elif scheme == "http" and allow_local and host in ("127.0.0.1", "localhost"):
+        default_port = 80
+    else:
+        raise HTTPException(status_code=400, detail={"error": "invalid_origin"})
+    try:
+        port = parsed.port
+    except ValueError:
+        raise HTTPException(status_code=400, detail={"error": "invalid_origin"}) from None
+    netloc = f"{host}:{port}" if port is not None and port != default_port else host
+    return f"{scheme}://{netloc}"
+
+
+def _extract_url_origin(url: str) -> str:
+    parsed = urlparse(url or "")
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80) or port is None:
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def _require_human_sso(cf_jwt: Optional[str]) -> str:
+    if not cf_jwt:
+        raise HTTPException(status_code=403, detail={"error": "human_sso_required"})
+    try:
+        parts = cf_jwt.split(".")
+        if len(parts) < 2:
+            raise ValueError("malformed jwt")
+        payload_b64 = parts[1] + ("=" * (-len(parts[1]) % 4))
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64))
+    except Exception:                                                 # noqa: BLE001
+        raise HTTPException(status_code=403, detail={"error": "human_sso_required"}) from None
+    email = payload.get("email")
+    if not isinstance(email, str) or "@" not in email or not email.strip():
+        raise HTTPException(status_code=403, detail={"error": "human_sso_required"})
+    email = email.strip().lower()
+    allowed_raw = os.environ.get("VAULT_ALLOWED_EMAILS", "")
+    allowed = {e.strip().lower() for e in allowed_raw.split(",") if e.strip()}
+    if allowed and email not in allowed:
+        raise HTTPException(status_code=403, detail={"error": "human_sso_required"})
+    return email
+
+
+def _check_same_origin(request: Request) -> None:
+    origin_hdr = request.headers.get("origin")
+    if not origin_hdr:
+        return
+    try:
+        got = _normalize_origin(origin_hdr)
+    except HTTPException:
+        # Handle localhost tests cleanly even when allow_local is off
+        got = _extract_url_origin(origin_hdr)
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip().lower()
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc or "").split(",")[0].strip()
+    expected = _extract_url_origin(f"{proto}://{host}")
+    if not expected or got != expected:
+        raise HTTPException(status_code=403, detail={"error": "origin_mismatch"})
+
+
+def _vault_encrypt(name: str, payload: dict[str, Any]) -> tuple[str, str]:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    key = _vault_key()
+    nonce = os.urandom(12)
+    aad = f"browser-pool-vault-v1:{name}".encode("utf-8")
+    plaintext = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    ciphertext = AESGCM(key).encrypt(nonce, plaintext, aad)
+    return base64.b64encode(nonce).decode("ascii"), base64.b64encode(ciphertext).decode("ascii")
+
+
+def _vault_decrypt(name: str, nonce_b64: str, ciphertext_b64: str) -> dict[str, Any]:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    key = _vault_key()
+    aad = f"browser-pool-vault-v1:{name}".encode("utf-8")
+    try:
+        nonce = base64.b64decode(nonce_b64)
+        ciphertext = base64.b64decode(ciphertext_b64)
+        plaintext = AESGCM(key).decrypt(nonce, ciphertext, aad)
+        data = json.loads(plaintext.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("invalid payload")
+        return data
+    except Exception:                                                 # noqa: BLE001
+        raise HTTPException(status_code=500, detail={"error": "vault_decrypt_failed"}) from None
+
+
+def _vault_write_envelope(name: str, label: str, allowed_origins: list[str], username: str, password: str) -> dict[str, Any]:
+    _vault_ensure_dir()
+    path = _vault_path(name)
+    now_iso = _now().isoformat()
+    created_at = now_iso
+    if path.exists():
+        try:
+            created_at = json.loads(path.read_text(encoding="utf-8")).get("created_at") or now_iso
+        except Exception:                                             # noqa: BLE001
+            pass
+    nonce_b64, ciphertext_b64 = _vault_encrypt(name, {"username": username, "password": password})
+    envelope = {
+        "schema": "browser-pool-vault-v1",
+        "name": name,
+        "label": label,
+        "allowed_origins": allowed_origins,
+        "has_username": bool(username),
+        "has_password": bool(password),
+        "created_at": created_at,
+        "updated_at": now_iso,
+        "nonce_b64": nonce_b64,
+        "ciphertext_b64": ciphertext_b64,
+    }
+    raw = json.dumps(envelope, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".vault-", suffix=".tmp", dir=str(VAULT_DIR))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, str(path))
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return {k: v for k, v in envelope.items() if k not in ("nonce_b64", "ciphertext_b64")}
+
+
+def _vault_read_meta(path: Path) -> dict[str, Any]:
+    env = json.loads(path.read_text(encoding="utf-8"))
+    return {
+        "name": env.get("name") or path.stem,
+        "label": env.get("label") or path.stem,
+        "allowed_origins": env.get("allowed_origins") or [],
+        "has_username": bool(env.get("has_username")),
+        "has_password": bool(env.get("has_password")),
+        "created_at": env.get("created_at"),
+        "updated_at": env.get("updated_at"),
+    }
+
+
+def _vault_delete_csrf(email: str, name: str) -> str:
+    return hmac.new(
+        _vault_key(),
+        f"delete:{email}:{name}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _vault_sweep_expired_locked(now_ts: float) -> None:
+    for tok, rec in list(_vault_intakes.items()):
+        if rec["status"] == "pending" and now_ts >= rec["expires_at_ts"]:
+            rec["status"] = "expired"
+            rec["csrf_token"] = ""
+        # Drop terminal records older than 24h to bound memory.
+        if rec["status"] != "pending" and now_ts - rec["expires_at_ts"] > 86400:
+            _vault_intakes.pop(tok, None)
+            _vault_intake_by_id.pop(rec["intake_id"], None)
+
+
+def _vault_html_page(title: str, body_html: str, status_code: int = 200, html_lang: str = "en") -> HTMLResponse:
+    doc = (
+        f"<!doctype html><html lang='{html.escape(html_lang, quote=True)}'><head>"
+        f"<meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{html.escape(title, quote=True)}</title>"
+        f"<style>{_VAULT_CSS}</style></head><body><div class='card'>{body_html}</div></body></html>"
+    )
+    return HTMLResponse(content=doc, status_code=status_code, headers=_VAULT_HTML_HEADERS)
+
+
+def _vault_match_page_target(targets: list[dict[str, Any]], tab_url: Optional[str]) -> dict[str, Any]:
+    pages = [t for t in targets if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+    if tab_url:
+        exact = [t for t in pages if t.get("url") == tab_url]
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            raise HTTPException(status_code=409, detail={"error": "ambiguous_target"})
+        want_p = urlparse(tab_url)
+        want_key = (_extract_url_origin(tab_url), want_p.path or "/")
+        by_op = [
+            t for t in pages
+            if (_extract_url_origin(t.get("url", "")), urlparse(t.get("url", "")).path or "/") == want_key
+        ]
+        if len(by_op) == 1:
+            return by_op[0]
+        raise HTTPException(status_code=409, detail={"error": "ambiguous_target"})
+    http_pages = [t for t in pages if (t.get("url") or "").startswith(("http://", "https://"))]
+    if len(http_pages) == 1:
+        return http_pages[0]
+    raise HTTPException(status_code=409, detail={"error": "ambiguous_target"})
+
+
+def _cdp_ws_url_for_pod(pod: str, raw_ws_url: str) -> str:
+    ws_parts = urlparse(raw_ws_url or "")
+    if not ws_parts.path.startswith("/devtools/"):
+        raise HTTPException(status_code=502, detail={"error": "invalid_cdp_target"})
+    base_parts = urlparse(_pod_internal_url(pod))
+    if not base_parts.scheme or not base_parts.netloc:
+        raise HTTPException(status_code=502, detail={"error": "invalid_pod_url"})
+    ws_scheme = "wss" if base_parts.scheme == "https" else "ws"
+    return f"{ws_scheme}://{base_parts.netloc}{base_parts.path.rstrip('/')}{ws_parts.path}"
+
+
+def _cdp_call(ws, msg_id: list[int], method: str, params: dict[str, Any]) -> dict[str, Any]:
+    msg_id[0] += 1
+    cur = msg_id[0]
+    ws.send(json.dumps({"id": cur, "method": method, "params": params}))
+    while True:
+        raw = ws.recv(timeout=10)
+        msg = json.loads(raw)
+        if msg.get("id") == cur:
+            if "error" in msg:
+                raise HTTPException(status_code=502, detail={"error": "cdp_command_failed", "method": method})
+            return msg.get("result") or {}
+
+
+def _cdp_eval_value(ws, msg_id: list[int], expression: str) -> Any:
+    res = _cdp_call(ws, msg_id, "Runtime.evaluate", {"expression": expression, "returnByValue": True})
+    if res.get("exceptionDetails"):
+        raise HTTPException(status_code=400, detail={"error": "selector_eval_failed"})
+    return (res.get("result") or {}).get("value")
+
+
+def _cdp_fill_secret(pod: str, secret_data: dict[str, Any], allowed_origins: list[str], req: VaultFillReq) -> dict[str, Any]:
+    from websockets.sync.client import connect as ws_connect
+
+    base_url = _pod_internal_url(pod)
+    headers = _pod_headers(pod)
+    try:
+        with httpx.Client(timeout=6.0) as c:
+            r = c.get(f"{base_url.rstrip('/')}/json/list", headers=headers)
+    except Exception:                                                 # noqa: BLE001
+        raise HTTPException(status_code=502, detail={"error": "pod_cdp_unreachable"}) from None
+    if r.status_code != 200:
+        raise HTTPException(status_code=502, detail={"error": "pod_cdp_unreachable"})
+    target = _vault_match_page_target(r.json(), req.tab_url)
+    page_origin = _extract_url_origin(target.get("url", ""))
+    if not page_origin or page_origin not in allowed_origins:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "origin_mismatch", "page_origin": page_origin, "allowed_origins": allowed_origins},
+        )
+    ws_url = _cdp_ws_url_for_pod(pod, target.get("webSocketDebuggerUrl", ""))
+    filled: list[str] = []
+    submitted = False
+    msg_id = [0]
+    try:
+        with ws_connect(ws_url, additional_headers=headers or None, open_timeout=8, close_timeout=4) as ws:
+            live_origin_raw = _cdp_eval_value(ws, msg_id, "location.origin")
+            live_origin = _extract_url_origin(str(live_origin_raw or ""))
+            if not live_origin or live_origin not in allowed_origins:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": "origin_mismatch", "page_origin": live_origin, "allowed_origins": allowed_origins},
+                )
+            fields = [
+                ("username", req.username_selector, secret_data.get("username") or "", False),
+                ("password", req.password_selector, secret_data.get("password") or "", not req.allow_non_password_input),
+            ]
+            for field_name, selector, value, require_password in fields:
+                if not selector or not value:
+                    continue
+                sel_js = json.dumps(selector)
+                prep_js = (
+                    "(() => {"
+                    f" const el = document.querySelector({sel_js});"
+                    " if (!el) return { ok: false, error: 'selector_not_found' };"
+                    " if (el.disabled || el.readOnly) return { ok: false, error: 'input_disabled' };"
+                    " const st = getComputedStyle(el);"
+                    " const rect = el.getBoundingClientRect();"
+                    " if (st.visibility === 'hidden' || st.display === 'none' || (rect.width === 0 && rect.height === 0 && el.getClientRects().length === 0))"
+                    "   return { ok: false, error: 'input_not_visible' };"
+                    f" if ({'true' if require_password else 'false'} && !(el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password'))"
+                    "   return { ok: false, error: 'target_not_password_input' };"
+                    " el.focus();"
+                    " const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
+                    " const desc = Object.getOwnPropertyDescriptor(proto, 'value');"
+                    " if (desc && desc.set) desc.set.call(el, ''); else el.value = '';"
+                    " el.dispatchEvent(new Event('input', { bubbles: true }));"
+                    " return { ok: true };"
+                    "})()"
+                )
+                prep = _cdp_eval_value(ws, msg_id, prep_js)
+                if not isinstance(prep, dict) or not prep.get("ok"):
+                    err_code = prep.get("error") if isinstance(prep, dict) else "selector_not_found"
+                    raise HTTPException(status_code=400, detail={"error": err_code, "field": field_name})
+                _cdp_call(ws, msg_id, "Input.insertText", {"text": value})
+                verify_js = (
+                    "(() => {"
+                    f" const el = document.querySelector({sel_js});"
+                    " if (!el) return false;"
+                    " el.dispatchEvent(new Event('change', { bubbles: true }));"
+                    " return (el.value || '').length > 0;"
+                    "})()"
+                )
+                ok_len = _cdp_eval_value(ws, msg_id, verify_js)
+                if not ok_len:
+                    raise HTTPException(status_code=502, detail={"error": "fill_verification_failed", "field": field_name})
+                filled.append(field_name)
+
+            if not filled:
+                raise HTTPException(status_code=400, detail={"error": "no_matching_secret_fields"})
+
+            if req.submit_selector:
+                sub_js = (
+                    "(() => {"
+                    f" const el = document.querySelector({json.dumps(req.submit_selector)});"
+                    " if (!el) return false;"
+                    " el.click(); return true;"
+                    "})()"
+                )
+                if not _cdp_eval_value(ws, msg_id, sub_js):
+                    raise HTTPException(status_code=400, detail={"error": "submit_selector_not_found"})
+                submitted = True
+            elif req.press_enter:
+                _cdp_call(ws, msg_id, "Input.dispatchKeyEvent", {
+                    "type": "rawKeyDown", "key": "Enter", "code": "Enter",
+                    "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13,
+                })
+                _cdp_call(ws, msg_id, "Input.dispatchKeyEvent", {
+                    "type": "keyUp", "key": "Enter", "code": "Enter",
+                    "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13,
+                })
+                submitted = True
+    except HTTPException:
+        raise
+    except Exception:                                                 # noqa: BLE001
+        raise HTTPException(status_code=502, detail={"error": "cdp_fill_failed"}) from None
+    return {"origin": live_origin, "filled": filled, "submitted": submitted}
+
+
+@app.get("/vault/secrets", dependencies=[Depends(_ephemeral_guard)])
+def vault_list_secrets(authorization: Optional[str] = Header(default=None)):
+    _check_auth(authorization)
+    if not VAULT_DIR.exists():
+        return {"secrets": []}
+    items = []
+    for path in sorted(VAULT_DIR.glob("*.enc")):
+        try:
+            items.append(_vault_read_meta(path))
+        except Exception:                                             # noqa: BLE001
+            continue
+    return {"secrets": items}
+
+
+@app.post("/vault/intakes", status_code=201, dependencies=[Depends(_ephemeral_guard)])
+def vault_create_intake(
+    req: VaultIntakeReq,
+    authorization: Optional[str] = Header(default=None),
+    cf_jwt: Optional[str] = Header(default=None, alias="Cf-Access-Jwt-Assertion"),
+    cf_access_client_id: Optional[str] = Header(default=None, alias="CF-Access-Client-Id"),
+):
+    _check_auth(authorization)
+    _vault_key()
+    _vault_path(req.name)
+    label = (req.label or "").strip()
+    if not 1 <= len(label) <= 120 or any(ord(ch) < 32 or ord(ch) == 127 for ch in label):
+        raise HTTPException(status_code=400, detail={"error": "invalid_label"})
+    if not req.allowed_origins or len(req.allowed_origins) > 10:
+        raise HTTPException(status_code=400, detail={"error": "invalid_allowed_origins"})
+    origins: list[str] = []
+    for raw_origin in req.allowed_origins:
+        norm = _normalize_origin(raw_origin)
+        if norm not in origins:
+            origins.append(norm)
+    ttl = req.ttl_seconds if req.ttl_seconds is not None else VAULT_INTAKE_TTL_SECONDS
+    if not 60 <= ttl <= 3600:
+        raise HTTPException(status_code=400, detail={"error": "invalid_ttl"})
+    quota_key, _ = _caller_identity(cf_jwt, cf_access_client_id, None, None)
+    now_dt = _now()
+    now_ts = now_dt.timestamp()
+    expires_dt = now_dt + timedelta(seconds=ttl)
+    with _vault_lock:
+        _vault_sweep_expired_locked(now_ts)
+        pending_count = sum(1 for r in _vault_intakes.values() if r["status"] == "pending")
+        if pending_count >= 50:
+            raise HTTPException(status_code=429, detail={"error": "too_many_pending_intakes"})
+        intake_id = str(uuid.uuid4())
+        intake_token = secrets.token_urlsafe(32)
+        csrf_token = secrets.token_urlsafe(24)
+        rec = {
+            "intake_id": intake_id,
+            "name": req.name,
+            "label": label,
+            "allowed_origins": origins,
+            "status": "pending",
+            "created_at": now_dt.isoformat(),
+            "expires_at": expires_dt.isoformat(),
+            "expires_at_ts": expires_dt.timestamp(),
+            "saved_at": None,
+            "has_username": False,
+            "has_password": False,
+            "csrf_token": csrf_token,
+        }
+        _vault_intakes[intake_token] = rec
+        _vault_intake_by_id[intake_id] = intake_token
+    base_url = os.environ.get("VAULT_PUBLIC_BASE_URL", VAULT_PUBLIC_BASE_URL).rstrip("/")
+    _audit("vault_intake_created", quota_key=quota_key, intake_id=intake_id,
+           name=req.name, allowed_origins=origins)
+    return {
+        "intake_id": intake_id,
+        "name": req.name,
+        "label": label,
+        "allowed_origins": origins,
+        "intake_url": f"{base_url}/vault/intake/{intake_token}",
+        "expires_at": expires_dt.isoformat(),
+    }
+
+
+@app.get("/vault/intakes/{intake_id}", dependencies=[Depends(_ephemeral_guard)])
+def vault_get_intake_status(intake_id: str, authorization: Optional[str] = Header(default=None)):
+    _check_auth(authorization)
+    now_ts = _now().timestamp()
+    with _vault_lock:
+        _vault_sweep_expired_locked(now_ts)
+        tok = _vault_intake_by_id.get(intake_id)
+        rec = _vault_intakes.get(tok) if tok else None
+        if not rec:
+            raise HTTPException(status_code=404, detail={"error": "intake_not_found"})
+        return {
+            "intake_id": rec["intake_id"],
+            "status": rec["status"],
+            "name": rec["name"],
+            "label": rec["label"],
+            "allowed_origins": rec["allowed_origins"],
+            "expires_at": rec["expires_at"],
+            "saved_at": rec["saved_at"],
+            "has_username": rec["has_username"],
+            "has_password": rec["has_password"],
+        }
+
+
+@app.post("/vault/fill", dependencies=[Depends(_ephemeral_guard)])
+def vault_fill_secret(
+    req: VaultFillReq,
+    authorization: Optional[str] = Header(default=None),
+    cf_jwt: Optional[str] = Header(default=None, alias="Cf-Access-Jwt-Assertion"),
+    cf_access_client_id: Optional[str] = Header(default=None, alias="CF-Access-Client-Id"),
+):
+    _check_auth(authorization)
+    if not req.username_selector and not req.password_selector:
+        raise HTTPException(status_code=400, detail={"error": "missing_selector"})
+    for sel in (req.username_selector, req.password_selector, req.submit_selector):
+        if sel is not None and not 1 <= len(sel) <= 512:
+            raise HTTPException(status_code=400, detail={"error": "invalid_selector"})
+    quota_key, _ = _caller_identity(cf_jwt, cf_access_client_id, None, None)
+    with _lock:
+        pod = _lease_to_pod.get(req.lease_id)
+        st = _state.get(pod) if pod else None
+        if not pod or not st:
+            raise HTTPException(status_code=404, detail={"error": "lease_not_found"})
+        if st.get("quota_key") != quota_key:
+            raise HTTPException(status_code=403, detail={"error": "lease_not_owned"})
+    path = _vault_path(req.name)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail={"error": "secret_not_found"})
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    allowed_origins = list(envelope.get("allowed_origins") or [])
+    if not allowed_origins:
+        raise HTTPException(status_code=500, detail={"error": "vault_invalid_envelope"})
+    secret_data = _vault_decrypt(req.name, envelope["nonce_b64"], envelope["ciphertext_b64"])
+    try:
+        res = _cdp_fill_secret(pod, secret_data, allowed_origins, req)
+    finally:
+        secret_data.clear()
+    _audit(
+        "vault_fill",
+        quota_key=quota_key,
+        lease_id=req.lease_id,
+        pod=pod,
+        name=req.name,
+        origin=res["origin"],
+        fields=res["filled"],
+        submitted=res["submitted"],
+    )
+    return {
+        "ok": True,
+        "name": req.name,
+        "origin": res["origin"],
+        "filled": res["filled"],
+        "submitted": res["submitted"],
+    }
+
+
+@app.get("/vault/intake/{token}")
+def vault_intake_form(
+    token: str,
+    lang: Optional[str] = None,
+    cf_jwt: Optional[str] = Header(default=None, alias="Cf-Access-Jwt-Assertion"),
+):
+    _require_human_sso(cf_jwt)
+    cur_lang = _vault_lang(lang)
+    t = _VAULT_I18N[cur_lang]
+    switcher = _vault_lang_switcher(f"/vault/intake/{token}", cur_lang)
+    now_ts = _now().timestamp()
+    with _vault_lock:
+        _vault_sweep_expired_locked(now_ts)
+        rec = _vault_intakes.get(token)
+        if not rec:
+            return _vault_html_page(
+                t["err_invalid_title"],
+                f"<div class='hdr'><h1>{t['err_invalid_h1']}</h1>{switcher}</div><p class='sub'>{t['err_invalid_sub']}</p>",
+                404,
+                html_lang=t["html_lang"],
+            )
+        if rec["status"] != "pending":
+            return _vault_html_page(
+                t["err_used_title"],
+                f"<div class='hdr'><h1>{t['err_used_h1']}</h1>{switcher}</div><p class='sub'>{t['err_used_sub']}</p>",
+                410,
+                html_lang=t["html_lang"],
+            )
+        label = html.escape(rec["label"], quote=True)
+        name = html.escape(rec["name"], quote=True)
+        origins_html = ", ".join(html.escape(o, quote=True) for o in rec["allowed_origins"])
+        csrf = html.escape(rec["csrf_token"], quote=True)
+        exp = html.escape(rec["expires_at"], quote=True)
+    manage_href = _vault_manage_url(cur_lang)
+    body = (
+        f"<div class='hdr'><h1>{t['title_store']}</h1>{switcher}</div>"
+        f"<p class='sub'>{label}</p>"
+        f"<div class='meta'><b>{t['item']}</b> {name}<br><b>{t['origins']}</b> {origins_html}<br><b>{t['expires']}</b> {exp}</div>"
+        f"<div class='warn'>{t['warn']}</div>"
+        f"<form method='post' autocomplete='on'>"
+        f"<input type='hidden' name='csrf_token' value='{csrf}'>"
+        f"<input type='hidden' name='lang' value='{cur_lang}'>"
+        f"<label for='u'>{t['username']}</label>"
+        f"<input id='u' name='username' type='text' autocomplete='username' autocapitalize='none' spellcheck='false'>"
+        f"<label for='p'>{t['password']}</label>"
+        f"<input id='p' name='password' type='password' autocomplete='current-password'>"
+        f"<button type='submit'>{t['save_btn']}</button>"
+        f"</form>"
+        f"<p class='muted' style='margin-top:14px'><a href='{manage_href}' style='color:#93c5fd'>{t['manage_link']}</a></p>"
+    )
+    return _vault_html_page(t["title_store"], body, 200, html_lang=t["html_lang"])
+
+
+@app.post("/vault/intake/{token}")
+async def vault_intake_submit(
+    token: str,
+    request: Request,
+    cf_jwt: Optional[str] = Header(default=None, alias="Cf-Access-Jwt-Assertion"),
+):
+    human_email = _require_human_sso(cf_jwt)
+    _check_same_origin(request)
+    q_lang = request.query_params.get("lang")
+    raw = await request.body()
+    if len(raw) > 16384:
+        cur_lang = _vault_lang(q_lang)
+        t = _VAULT_I18N[cur_lang]
+        return _vault_html_page(t["err_large_title"], f"<h1>{t['err_large_h1']}</h1>", 413, html_lang=t["html_lang"])
+    form = parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
+    cur_lang = _vault_lang((form.get("lang") or [q_lang or ""])[0])
+    t = _VAULT_I18N[cur_lang]
+    submitted_csrf = (form.get("csrf_token") or [""])[0]
+    username = (form.get("username") or [""])[0].strip()
+    password = (form.get("password") or [""])[0]
+    now_dt = _now()
+    with _vault_lock:
+        _vault_sweep_expired_locked(now_dt.timestamp())
+        rec = _vault_intakes.get(token)
+        if not rec:
+            return _vault_html_page(t["err_invalid_title"], f"<h1>{t['err_invalid_h1']}</h1>", 404, html_lang=t["html_lang"])
+        if rec["status"] != "pending":
+            return _vault_html_page(t["err_used_title"], f"<h1>{t['err_used_h1']}</h1>", 410, html_lang=t["html_lang"])
+        if not submitted_csrf or not hmac.compare_digest(submitted_csrf, rec["csrf_token"]):
+            return _vault_html_page(
+                t["err_csrf_title"],
+                f"<h1>{t['err_csrf_h1']}</h1><p class='sub'>{t['err_csrf_sub']}</p>",
+                403,
+                html_lang=t["html_lang"],
+            )
+        if not username and not password:
+            return _vault_html_page(t["err_empty_title"], f"<h1>{t['err_empty_h1']}</h1>", 400, html_lang=t["html_lang"])
+        meta = _vault_write_envelope(rec["name"], rec["label"], rec["allowed_origins"], username, password)
+        rec["status"] = "saved"
+        rec["saved_at"] = now_dt.isoformat()
+        rec["has_username"] = bool(username)
+        rec["has_password"] = bool(password)
+        rec["csrf_token"] = ""
+    del username, password
+    _audit(
+        "vault_save",
+        actor=human_email,
+        name=meta["name"],
+        allowed_origins=meta["allowed_origins"],
+        has_username=meta["has_username"],
+        has_password=meta["has_password"],
+    )
+    saved_body = t["saved_body_tpl"].format(
+        label=html.escape(meta["label"], quote=True),
+        name=html.escape(meta["name"], quote=True),
+    )
+    manage_href = _vault_manage_url(cur_lang)
+    return _vault_html_page(
+        t["saved_title"],
+        f"<h1>{t['saved_h1']}</h1><p class='sub'>{saved_body}</p>"
+        f"<p class='muted'>{t['saved_sub']}</p>"
+        f"<p class='muted' style='margin-top:14px'><a href='{manage_href}' style='color:#93c5fd'>{t['manage_link']}</a></p>",
+        200,
+        html_lang=t["html_lang"],
+    )
+
+
+@app.get("/vault/manage")
+def vault_manage_html(
+    lang: Optional[str] = None,
+    cf_jwt: Optional[str] = Header(default=None, alias="Cf-Access-Jwt-Assertion"),
+):
+    human_email = _require_human_sso(cf_jwt)
+    cur_lang = _vault_lang(lang)
+    t = _VAULT_I18N[cur_lang]
+    switcher = _vault_lang_switcher("/vault/manage", cur_lang)
+    items = []
+    if VAULT_DIR.exists():
+        for path in sorted(VAULT_DIR.glob("*.enc")):
+            try:
+                items.append(_vault_read_meta(path))
+            except Exception:                                         # noqa: BLE001
+                continue
+    rows = []
+    for item in items:
+        nm = html.escape(item["name"], quote=True)
+        lbl = html.escape(item["label"], quote=True)
+        origins = ", ".join(html.escape(o, quote=True) for o in item["allowed_origins"])
+        upd = html.escape(str(item.get("updated_at") or ""), quote=True)
+        csrf = html.escape(_vault_delete_csrf(human_email, item["name"]), quote=True)
+        rows.append(
+            f"<div class='item'><div class='row'><div><b>{lbl}</b><br><span class='muted'>{nm}</span></div>"
+            f"<form method='post' action='/vault/manage/delete'>"
+            f"<input type='hidden' name='name' value='{nm}'>"
+            f"<input type='hidden' name='csrf_token' value='{csrf}'>"
+            f"<input type='hidden' name='lang' value='{cur_lang}'>"
+            f"<button class='danger' type='submit'>{t['delete_btn']}</button></form></div>"
+            f"<div class='muted' style='margin-top:6px'>{t['meta_origins']} {origins}<br>{t['meta_updated']} {upd}</div></div>"
+        )
+    content = "".join(rows) if rows else f"<p class='sub'>{t['empty']}</p>"
+    signed_in = t["signed_in_tpl"].format(email=html.escape(human_email, quote=True))
+    return _vault_html_page(
+        t["manage_title"],
+        f"<div class='hdr'><h1>{t['manage_h1']}</h1>{switcher}</div><p class='sub'>{signed_in}</p>{content}",
+        200,
+        html_lang=t["html_lang"],
+    )
+
+
+@app.post("/vault/manage/delete")
+async def vault_manage_delete(
+    request: Request,
+    cf_jwt: Optional[str] = Header(default=None, alias="Cf-Access-Jwt-Assertion"),
+):
+    human_email = _require_human_sso(cf_jwt)
+    _check_same_origin(request)
+    raw = await request.body()
+    form = parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
+    cur_lang = _vault_lang((form.get("lang") or [request.query_params.get("lang") or ""])[0])
+    t = _VAULT_I18N[cur_lang]
+    name = (form.get("name") or [""])[0]
+    submitted_csrf = (form.get("csrf_token") or [""])[0]
+    path = _vault_path(name)
+    expected_csrf = _vault_delete_csrf(human_email, name)
+    if not submitted_csrf or not hmac.compare_digest(submitted_csrf, expected_csrf):
+        return _vault_html_page(t["err_csrf_title"], f"<h1>{t['err_csrf_h1']}</h1>", 403, html_lang=t["html_lang"])
+    if path.exists():
+        path.unlink()
+        _audit("vault_delete", actor=human_email, name=name)
+    return RedirectResponse(url=_vault_manage_url(cur_lang), status_code=303, headers=_VAULT_HTML_HEADERS)
 
 
 # --------------------------------------------------------------------------- #

@@ -124,6 +124,9 @@ route_cases = [
     ("DELETE", f"/trash/{TRASH_ID}", {}),
     ("GET", "/admin/status", {}),
     ("GET", "/admin/log", {}),
+    ("GET", "/vault/secrets", {}),
+    ("POST", "/vault/intakes", {"json": {"name": "ephemeral-secret", "label": "Blocked", "allowed_origins": ["https://example.com"]}}),
+    ("POST", "/vault/fill", {"json": {"lease_id": "nonexistent", "name": "ephemeral-secret", "password_selector": "input[type=password]"}}),
 ]
 for method, path, kwargs in route_cases:
     response = call(method, path, EPH, **kwargs)

@@ -253,6 +253,21 @@ async function allocatorPasskeys(path = "", init = {}) {
   return r.json();
 }
 
+async function allocatorVault(path = "", init = {}) {
+  const r = await fetch(`${ALLOCATOR}/vault${path}`, {
+    ...init,
+    headers: { ...CF_HEADERS, ...(init.body ? { "Content-Type": "application/json" } : {}) },
+  });
+  const text = await r.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : {}; } catch {}
+  if (!r.ok) {
+    const detail = json?.detail ? JSON.stringify(json.detail) : text.slice(0, 200);
+    throw new Error(`allocator/vault${path} HTTP ${r.status}: ${detail}`);
+  }
+  return json;
+}
+
 // --------------------------------------------------------------------------- //
 //  Passkeys                                                                   //
 // --------------------------------------------------------------------------- //
@@ -757,6 +772,57 @@ const TOOLS = [
       required: ["name"],
     },
   },
+  {
+    name: "browser_list_secrets",
+    description: "List saved web-login credentials metadata (names, labels, allowed_origins — never plaintext secrets) stored in the allocator Secure Store.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "browser_request_secret_input",
+    description: "Create a one-time, human-SSO-gated mobile web form URL so the user can enter a website's username/password directly into the encrypted Secure Store without pasting credentials into chat. Holds any active browser lease while waiting. Never ask for Tier-0 secrets (banking, master passwords, TOTP seeds).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Stable credential key (e.g. penana-main), letters/digits/._-." },
+        label: { type: "string", description: "Human-readable label shown on the card (e.g. Penana Login)." },
+        allowed_origins: {
+          type: "array",
+          items: { type: "string" },
+          description: "Exact HTTPS origins this credential may be autofilled into (e.g. ['https://www.penana.com']).",
+        },
+        ttl_seconds: { type: "number", description: "Intake link lifetime in seconds (60..3600, default 900)." },
+      },
+      required: ["name", "label", "allowed_origins"],
+    },
+  },
+  {
+    name: "browser_wait_for_secret_input",
+    description: "Poll a pending secret intake created by browser_request_secret_input until the user saves it or it expires/times out. Returns metadata only — never plaintext.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        intake_id: { type: "string" },
+        timeout_s: { type: "number", description: "Max seconds to wait (default 300, max 1800)." },
+      },
+      required: ["intake_id"],
+    },
+  },
+  {
+    name: "browser_fill_secret",
+    description: "Fill a stored Secure Store credential directly into the active tab's inputs server-side via CDP Input.insertText. The agent never sees plaintext credentials. Enforces allowed_origins and requires type='password' for password_selector unless allow_non_password_input=true.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Credential name from browser_list_secrets / browser_request_secret_input." },
+        username_selector: { type: "string", description: "CSS selector for username/email input." },
+        password_selector: { type: "string", description: "CSS selector for password input (type='password')." },
+        submit_selector: { type: "string", description: "Optional CSS selector to click after filling." },
+        press_enter: { type: "boolean", description: "Press Enter after filling (ignored if submit_selector is provided)." },
+        allow_non_password_input: { type: "boolean", description: "Allow password_selector on a non-password input (default false)." },
+      },
+      required: ["name"],
+    },
+  },
 ];
 
 // --------------------------------------------------------------------------- //
@@ -1152,6 +1218,71 @@ async function handleTool(name, args) {
     case "browser_passkey_delete": {
       if (!args?.name) throw new Error("name required");
       return await allocatorPasskeys(`/${encodeURIComponent(args.name)}`, { method: "DELETE" });
+    }
+
+    case "browser_list_secrets": {
+      return await allocatorVault("/secrets");
+    }
+
+    case "browser_request_secret_input": {
+      const body = {
+        name: args.name,
+        label: args.label,
+        allowed_origins: args.allowed_origins,
+        ...(args.ttl_seconds != null ? { ttl_seconds: args.ttl_seconds } : {}),
+      };
+      const created = await allocatorVault("/intakes", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      if (lease) {
+        const waitMs = ((args.ttl_seconds || 900) + 60) * 1000;
+        holdUntilMs = Math.max(holdUntilMs, Date.now() + waitMs);
+      }
+      return {
+        ...created,
+        next_step: "Send intake_url to the user (requires Cloudflare Access SSO login on their phone/browser), then call browser_wait_for_secret_input.",
+      };
+    }
+
+    case "browser_wait_for_secret_input": {
+      if (!args?.intake_id) throw new Error("intake_id required");
+      const maxS = Math.min(Math.max(Number(args.timeout_s ?? 300), 1), 1800);
+      const deadline = Date.now() + maxS * 1000;
+      while (Date.now() < deadline) {
+        const st = await allocatorVault(`/intakes/${encodeURIComponent(args.intake_id)}`);
+        if (st.status !== "pending") {
+          return {
+            outcome: st.status,
+            intake_id: st.intake_id,
+            name: st.name,
+            allowed_origins: st.allowed_origins,
+            has_username: st.has_username,
+            has_password: st.has_password,
+            saved_at: st.saved_at,
+          };
+        }
+        await new Promise((r) => setTimeout(r, Math.min(2000, Math.max(100, deadline - Date.now()))));
+      }
+      return { outcome: "timeout", intake_id: args.intake_id };
+    }
+
+    case "browser_fill_secret": {
+      await ensureBrowser();
+      const body = {
+        lease_id: lease.lease_id,
+        name: args.name,
+        tab_url: page.url(),
+        ...(args.username_selector ? { username_selector: args.username_selector } : {}),
+        ...(args.password_selector ? { password_selector: args.password_selector } : {}),
+        ...(args.submit_selector ? { submit_selector: args.submit_selector } : {}),
+        press_enter: !!args.press_enter,
+        allow_non_password_input: !!args.allow_non_password_input,
+      };
+      return await allocatorVault("/fill", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
     }
 
     default:

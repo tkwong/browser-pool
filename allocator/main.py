@@ -2365,7 +2365,14 @@ def _extract_url_origin(url: str) -> str:
     return f"{scheme}://{host}:{port}"
 
 
-def _require_human_sso(cf_jwt: Optional[str]) -> str:
+def _require_human_sso(cf_jwt: Optional[str], request: Optional[Request] = None) -> str:
+    proxy_secret = os.environ.get("VAULT_TRUSTED_PROXY_SECRET", "").strip()
+    if request is not None and len(proxy_secret) >= 32:
+        got_secret = request.headers.get("x-vault-proxy-secret", "")
+        actor = (request.headers.get("x-vault-human-actor") or "").strip()
+        if got_secret and actor and hmac.compare_digest(got_secret, proxy_secret):
+            if len(actor) <= 128 and all(32 <= ord(c) < 127 for c in actor):
+                return actor
     if not cf_jwt:
         raise HTTPException(status_code=403, detail={"error": "human_sso_required"})
     try:
@@ -2831,10 +2838,11 @@ def vault_fill_secret(
 @app.get("/vault/intake/{token}")
 def vault_intake_form(
     token: str,
+    request: Request,
     lang: Optional[str] = None,
     cf_jwt: Optional[str] = Header(default=None, alias="Cf-Access-Jwt-Assertion"),
 ):
-    _require_human_sso(cf_jwt)
+    _require_human_sso(cf_jwt, request)
     cur_lang = _vault_lang(lang)
     t = _VAULT_I18N[cur_lang]
     switcher = _vault_lang_switcher(f"/vault/intake/{token}", cur_lang)
@@ -2887,7 +2895,7 @@ async def vault_intake_submit(
     request: Request,
     cf_jwt: Optional[str] = Header(default=None, alias="Cf-Access-Jwt-Assertion"),
 ):
-    human_email = _require_human_sso(cf_jwt)
+    human_email = _require_human_sso(cf_jwt, request)
     _check_same_origin(request)
     q_lang = request.query_params.get("lang")
     raw = await request.body()
@@ -2950,10 +2958,11 @@ async def vault_intake_submit(
 
 @app.get("/vault/manage")
 def vault_manage_html(
+    request: Request,
     lang: Optional[str] = None,
     cf_jwt: Optional[str] = Header(default=None, alias="Cf-Access-Jwt-Assertion"),
 ):
-    human_email = _require_human_sso(cf_jwt)
+    human_email = _require_human_sso(cf_jwt, request)
     cur_lang = _vault_lang(lang)
     t = _VAULT_I18N[cur_lang]
     switcher = _vault_lang_switcher("/vault/manage", cur_lang)
@@ -2995,7 +3004,7 @@ async def vault_manage_delete(
     request: Request,
     cf_jwt: Optional[str] = Header(default=None, alias="Cf-Access-Jwt-Assertion"),
 ):
-    human_email = _require_human_sso(cf_jwt)
+    human_email = _require_human_sso(cf_jwt, request)
     _check_same_origin(request)
     raw = await request.body()
     form = parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)

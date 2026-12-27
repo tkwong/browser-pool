@@ -508,6 +508,74 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(d_en.status_code, 303)
         self.assertEqual(d_en.headers.get("location"), "/vault/manage")
 
+    def test_trusted_tailscale_proxy_auth_and_forgery_rejected(self):
+        proxy_secret = secrets.token_hex(32)
+        os.environ["VAULT_TRUSTED_PROXY_SECRET"] = proxy_secret
+        self.addCleanup(os.environ.pop, "VAULT_TRUSTED_PROXY_SECRET", None)
+
+        r = self.client.post(
+            "/vault/intakes",
+            headers=AGENT_A,
+            json={"name": "ts-proxy-test", "label": "TS Proxy Demo", "allowed_origins": ["https://www.penana.com"]},
+        )
+        self.assertEqual(r.status_code, 201)
+        token = r.json()["intake_url"].rsplit("/", 1)[1]
+
+        # Forged/missing secret rejected on all 4 human routes
+        for bad_hdrs in (
+            {"X-Vault-Human-Actor": "iphone194 (Tailscale)"},
+            {"X-Vault-Proxy-Secret": "wrong" * 16, "X-Vault-Human-Actor": "iphone194 (Tailscale)"},
+        ):
+            self.assertEqual(self.client.get(f"/vault/intake/{token}", headers=bad_hdrs).status_code, 403)
+            self.assertEqual(self.client.post(f"/vault/intake/{token}", headers=bad_hdrs, content="x=1").status_code, 403)
+            self.assertEqual(self.client.get("/vault/manage", headers=bad_hdrs).status_code, 403)
+            self.assertEqual(self.client.post("/vault/manage/delete", headers=bad_hdrs, content="x=1").status_code, 403)
+
+        proxy_hdrs = {
+            "X-Vault-Proxy-Secret": proxy_secret,
+            "X-Vault-Human-Actor": "iphone194 (Tailscale)",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "proxmox.tail0992b0.ts.net:8443",
+        }
+        g = self.client.get(f"/vault/intake/{token}", headers=proxy_hdrs)
+        self.assertEqual(g.status_code, 200)
+        csrf = re.search(r"name='csrf_token' value='([^']+)'", g.text).group(1)
+
+        # Wrong Origin rejected even with valid proxy secret
+        bad_origin = self.client.post(
+            f"/vault/intake/{token}",
+            headers={**proxy_hdrs, "Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example"},
+            content=urlencode({"csrf_token": csrf, "username": "u", "password": "p"}),
+        )
+        self.assertEqual(bad_origin.status_code, 403)
+
+        # Valid Origin + proxy secret saves cleanly
+        ok_save = self.client.post(
+            f"/vault/intake/{token}",
+            headers={**proxy_hdrs, "Content-Type": "application/x-www-form-urlencoded", "Origin": "https://proxmox.tail0992b0.ts.net:8443"},
+            content=urlencode({"csrf_token": csrf, "username": "u", "password": "synthetic-ts-pw"}),
+        )
+        self.assertEqual(ok_save.status_code, 200)
+        self.assertIn("Saved Securely", ok_save.text)
+
+        # Manage page displays Tailscale actor and delete works with matching Origin + CSRF
+        m = self.client.get("/vault/manage", headers=proxy_hdrs)
+        self.assertEqual(m.status_code, 200)
+        self.assertIn("Signed in as iphone194 (Tailscale)", m.text)
+        csrf_del = re.search(r"name='name' value='ts-proxy-test'><input type='hidden' name='csrf_token' value='([^']+)'", m.text).group(1)
+        d = self.client.post(
+            "/vault/manage/delete",
+            headers={**proxy_hdrs, "Content-Type": "application/x-www-form-urlencoded", "Origin": "https://proxmox.tail0992b0.ts.net:8443"},
+            content=urlencode({"name": "ts-proxy-test", "csrf_token": csrf_del}),
+            follow_redirects=False,
+        )
+        self.assertEqual(d.status_code, 303)
+        self.assertEqual(d.headers.get("location"), "/vault/manage")
+
+        # Unsetting VAULT_TRUSTED_PROXY_SECRET disables proxy auth immediately
+        os.environ.pop("VAULT_TRUSTED_PROXY_SECRET", None)
+        self.assertEqual(self.client.get("/vault/manage", headers=proxy_hdrs).status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

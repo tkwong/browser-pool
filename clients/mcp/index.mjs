@@ -1241,7 +1241,7 @@ async function handleTool(name, args) {
       }
       return {
         ...created,
-        next_step: "Send intake_url to the user (requires Cloudflare Access SSO login on their phone/browser), then call browser_wait_for_secret_input.",
+        next_step: "Send intake_url to the user (zero-OTP on allowlisted Tailscale personal devices, or Cloudflare Access SSO fallback), then call browser_wait_for_secret_input.",
       };
     }
 

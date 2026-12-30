@@ -2164,7 +2164,7 @@ _VAULT_HTML_HEADERS = {
     "Pragma": "no-cache",
     "X-Frame-Options": "DENY",
     "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
 }
 _VAULT_CSS = """
@@ -2398,6 +2398,11 @@ def _check_same_origin(request: Request) -> None:
     origin_hdr = request.headers.get("origin")
     if not origin_hdr:
         return
+    if origin_hdr.strip().lower() == "null":
+        sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sfs != "cross-site":
+            return
+        raise HTTPException(status_code=403, detail={"error": "origin_mismatch"})
     try:
         got = _normalize_origin(origin_hdr)
     except HTTPException:

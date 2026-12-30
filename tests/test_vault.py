@@ -576,6 +576,84 @@ class VaultTests(unittest.TestCase):
         os.environ.pop("VAULT_TRUSTED_PROXY_SECRET", None)
         self.assertEqual(self.client.get("/vault/manage", headers=proxy_hdrs).status_code, 403)
 
+    def test_safari_same_origin_referrer_policy_and_null_origin_guard(self):
+        proxy_secret = secrets.token_hex(32)
+        os.environ["VAULT_TRUSTED_PROXY_SECRET"] = proxy_secret
+        self.addCleanup(os.environ.pop, "VAULT_TRUSTED_PROXY_SECRET", None)
+
+        r = self.client.post(
+            "/vault/intakes",
+            headers=AGENT_A,
+            json={"name": "safari-null-test", "label": "Safari Origin Demo", "allowed_origins": ["https://www.penana.com"]},
+        )
+        self.assertEqual(r.status_code, 201)
+        token = r.json()["intake_url"].rsplit("/", 1)[1]
+
+        proxy_hdrs = {
+            "X-Vault-Proxy-Secret": proxy_secret,
+            "X-Vault-Human-Actor": "macbook-air-1 (Tailscale)",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "proxmox-1-1.tail0992b0.ts.net:8443",
+        }
+        g = self.client.get(f"/vault/intake/{token}", headers=proxy_hdrs)
+        self.assertEqual(g.status_code, 200)
+        self.assertEqual(g.headers.get("referrer-policy"), "same-origin")
+        csrf = re.search(r"name='csrf_token' value='([^']+)'", g.text).group(1)
+
+        m0 = self.client.get("/vault/manage", headers=proxy_hdrs)
+        self.assertEqual(m0.status_code, 200)
+        self.assertEqual(m0.headers.get("referrer-policy"), "same-origin")
+
+        # Cross-site null origin rejected
+        bad_cross = self.client.post(
+            f"/vault/intake/{token}",
+            headers={**proxy_hdrs, "Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Sec-Fetch-Site": "cross-site"},
+            content=urlencode({"csrf_token": csrf, "username": "u", "password": "p"}),
+        )
+        self.assertEqual(bad_cross.status_code, 403)
+        self.assertEqual(bad_cross.json()["detail"]["error"], "origin_mismatch")
+
+        # Evil origin rejected
+        bad_evil = self.client.post(
+            f"/vault/intake/{token}",
+            headers={**proxy_hdrs, "Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example"},
+            content=urlencode({"csrf_token": csrf, "username": "u", "password": "p"}),
+        )
+        self.assertEqual(bad_evil.status_code, 403)
+        self.assertEqual(bad_evil.json()["detail"]["error"], "origin_mismatch")
+
+        # Same-origin null origin with invalid CSRF hits CSRF check (not origin_mismatch)
+        bad_csrf = self.client.post(
+            f"/vault/intake/{token}",
+            headers={**proxy_hdrs, "Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Sec-Fetch-Site": "same-origin"},
+            content=urlencode({"csrf_token": "wrong", "username": "u", "password": "p"}),
+        )
+        self.assertEqual(bad_csrf.status_code, 403)
+        self.assertIn("Security Check Failed", bad_csrf.text)
+        self.assertNotIn("origin_mismatch", bad_csrf.text)
+
+        # Same-origin null origin with valid CSRF saves cleanly
+        ok_save = self.client.post(
+            f"/vault/intake/{token}",
+            headers={**proxy_hdrs, "Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Sec-Fetch-Site": "same-origin"},
+            content=urlencode({"csrf_token": csrf, "username": "u", "password": "synthetic-safari-pw"}),
+        )
+        self.assertEqual(ok_save.status_code, 200)
+        self.assertIn("Saved Securely", ok_save.text)
+
+        # Same-origin null origin delete with valid CSRF succeeds
+        m1 = self.client.get("/vault/manage", headers=proxy_hdrs)
+        self.assertEqual(m1.status_code, 200)
+        csrf_del = re.search(r"name='name' value='safari-null-test'><input type='hidden' name='csrf_token' value='([^']+)'", m1.text).group(1)
+        d = self.client.post(
+            "/vault/manage/delete",
+            headers={**proxy_hdrs, "Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Sec-Fetch-Site": "same-origin"},
+            content=urlencode({"name": "safari-null-test", "csrf_token": csrf_del}),
+            follow_redirects=False,
+        )
+        self.assertEqual(d.status_code, 303)
+        self.assertEqual(d.headers.get("location"), "/vault/manage")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
